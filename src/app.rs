@@ -1873,16 +1873,16 @@ impl State {
                     self.burn.update(cols, rows, &chars, since);
                     self.burn_at = now;
                 }
-                // Ghosts go under the live text.
+                // Ghosts go under the live text. Their strength is in alpha:
+                // they faintly lighten whatever is beneath (black or a
+                // colored/inverse background) instead of replacing it,
+                // which would stamp dark copies of old text into bright cells.
                 let k = self.crt.burn_in * 0.25;
                 let ghosts = self
                     .burn
                     .ghosts(&chars, 0.03)
                     .into_iter()
-                    .map(|(c, r, ch, w)| {
-                        let v = w * k;
-                        (c, r, ch, [v, v, v, 1.0])
-                    });
+                    .map(|(c, r, ch, w)| (c, r, ch, [1.0, 1.0, 1.0, w * k]));
                 let mut under = Vec::new();
                 grid::draw_chars(ghosts, &mut self.renderer.raster, &self.layout, &mut under);
                 cells.fg.splice(0..0, under);
