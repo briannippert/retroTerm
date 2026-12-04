@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e2dcc8"/>
+      <stop offset="1" stop-color="#a39a80"/>
+    </linearGradient>
+    <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8c836b"/>
+      <stop offset="1" stop-color="#6e6754"/>
+    </linearGradient>
+    <radialGradient id="screen" cx="0.5" cy="0.45" r="0.75">
+      <stop offset="0" stop-color="#14501f"/>
+      <stop offset="0.7" stop-color="#072610"/>
+      <stop offset="1" stop-color="#020a04"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#4dff7a" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#4dff7a" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- stand -->
+  <path d="M92 206 H164 L182 240 H74 Z" fill="url(#stand)"/>
+  <!-- case -->
+  <rect x="16" y="14" width="224" height="200" rx="24" fill="url(#body)"/>
+  <rect x="16" y="14" width="224" height="200" rx="24" fill="none" stroke="#5f5847" stroke-width="3"/>
+  <!-- bezel -->
+  <rect x="32" y="30" width="192" height="154" rx="16" fill="#2a2925"/>
+  <!-- curved tube face -->
+  <path d="M50 46 Q128 36 206 46 Q216 107 206 168 Q128 178 50 168 Q40 107 50 46 Z" fill="url(#screen)"/>
+  <!-- phosphor glow behind the prompt -->
+  <ellipse cx="112" cy="107" rx="72" ry="44" fill="url(#halo)"/>
+  <!-- ">_" prompt in chunky pixels -->
+  <g fill="#5cff86">
+    <rect x="66" y="82" width="12" height="12"/>
+    <rect x="78" y="94" width="12" height="12"/>
+    <rect x="90" y="106" width="12" height="12"/>
+    <rect x="78" y="118" width="12" height="12"/>
+    <rect x="66" y="130" width="12" height="12"/>
+    <rect x="114" y="130" width="48" height="12"/>
+  </g>
+  <!-- scanlines -->
+  <g fill="#000" opacity="0.28">
+    <rect x="44" y="50" width="168" height="2"/><rect x="44" y="56" width="168" height="2"/>
+    <rect x="44" y="62" width="168" height="2"/><rect x="44" y="68" width="168" height="2"/>
+    <rect x="44" y="74" width="168" height="2"/><rect x="44" y="80" width="168" height="2"/>
+    <rect x="44" y="86" width="168" height="2"/><rect x="44" y="92" width="168" height="2"/>
+    <rect x="44" y="98" width="168" height="2"/><rect x="44" y="104" width="168" height="2"/>
+    <rect x="44" y="110" width="168" height="2"/><rect x="44" y="116" width="168" height="2"/>
+    <rect x="44" y="122" width="168" height="2"/><rect x="44" y="128" width="168" height="2"/>
+    <rect x="44" y="134" width="168" height="2"/><rect x="44" y="140" width="168" height="2"/>
+    <rect x="44" y="146" width="168" height="2"/><rect x="44" y="152" width="168" height="2"/>
+    <rect x="44" y="158" width="168" height="2"/><rect x="44" y="164" width="168" height="2"/>
+  </g>
+  <!-- glass reflection -->
+  <path d="M58 52 Q118 44 176 50 Q112 62 60 96 Z" fill="#ffffff" opacity="0.10"/>
+  <!-- badge, vents and power LED -->
+  <rect x="44" y="194" width="40" height="6" rx="3" fill="#7d7562"/>
+  <rect x="150" y="192" width="44" height="3" rx="1.5" fill="#7d7562"/>
+  <rect x="150" y="198" width="44" height="3" rx="1.5" fill="#7d7562"/>
+  <circle cx="212" cy="197" r="5" fill="#3cff6e"/>
+  <circle cx="212" cy="197" r="9" fill="#3cff6e" opacity="0.25"/>
+</svg>

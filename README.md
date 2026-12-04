@@ -25,12 +25,23 @@ cargo run --release -- -e htop
 
 The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr/share/fonts/pc/Px_IBM_VGA8.ttf`). If that isn't installed, retroTerm falls back to DejaVu Sans Mono. See `config.example.toml` for all settings. The config lives at `~/.config/retroterm/config.toml`.
 
+## Install as a .deb
+
+```sh
+./packaging/build-deb.sh
+sudo apt install ./target/deb/retroterm_0.1.0_amd64.deb
+```
+
+This installs `/usr/bin/retroterm`, a desktop entry with an icon (search "retroTerm" in Activities), and the docs under `/usr/share/doc/retroterm`. Right-click the app icon to open amber, white or color windows.
+
+The icon source is `packaging/retroterm.svg`. After editing it, regenerate the PNGs with `packaging/render-icons.py packaging/retroterm.svg packaging/icons 16 24 32 48 64 128 256 512`. That script needs python3-gi and librsvg.
+
 ## Hotkeys
 
 | Keys | Action |
 |---|---|
 | Ctrl+Shift+C / V | Copy selection / paste (middle-click also pastes) |
-| Ctrl+Shift+P | Cycle phosphor: green → amber → white → colour |
+| Ctrl+Shift+P | Cycle phosphor: green → amber → white → color |
 | Ctrl+Shift+E | Toggle CRT effects |
 | Ctrl+Shift+= / - / 0 | Font size up / down / reset |
 | Shift+PgUp / PgDn / Home / End | Scrollback |

@@ -100,7 +100,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (m == 0u) { mk.r = 1.0; } else if (m == 1u) { mk.g = 1.0; } else { mk.b = 1.0; }
     col *= mk / (1.0 - u.b.z * 0.6667);
 
-    // Colour tubes get less glow so saturated colours don't wash out.
+    // Color tubes get less glow so saturated colors don't wash out.
     col += glow * u.b.w * select(0.5, 1.0, mono);
 
     if (mono) {

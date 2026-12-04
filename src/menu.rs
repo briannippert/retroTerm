@@ -78,7 +78,7 @@ pub fn entries(ctx: &MenuContext) -> Vec<Entry> {
         radio("Green phosphor", Phosphor::Green),
         radio("Amber phosphor", Phosphor::Amber),
         radio("White phosphor", Phosphor::White),
-        radio("Colour", Phosphor::Color),
+        radio("Color", Phosphor::Color),
         item(
             "CRT effects",
             "Ctrl+Shift+E",

@@ -55,7 +55,7 @@ fn main() -> Result<()> {
                     "green" => Phosphor::Green,
                     "amber" => Phosphor::Amber,
                     "white" => Phosphor::White,
-                    "color" | "colour" => Phosphor::Color,
+                    "color" => Phosphor::Color,
                     other => bail!("unknown phosphor '{other}'"),
                 });
             }

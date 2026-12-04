@@ -68,6 +68,21 @@ pub fn power_off_curve(t: f32) -> Option<[f32; 3]> {
     }
 }
 
+/// Window icon for X11 (Wayland takes it from the .desktop file).
+fn window_icon() -> Option<winit::window::Icon> {
+    const PNG: &[u8] = include_bytes!("../packaging/icons/retroterm-64.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
 pub struct App {
     cfg: Config,
     proxy: EventLoopProxy<UserEvent>,
@@ -138,7 +153,8 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("retroTerm")
             .with_inner_size(LogicalSize::new(w, h))
-            .with_min_inner_size(LogicalSize::new(240, 160));
+            .with_min_inner_size(LogicalSize::new(240, 160))
+            .with_window_icon(window_icon());
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland;
@@ -944,6 +960,11 @@ impl ApplicationHandler<UserEvent> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_icon_decodes() {
+        assert!(window_icon().is_some());
+    }
 
     #[test]
     fn power_curves_start_and_end_sensibly() {

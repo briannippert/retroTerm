@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=retroTerm
+GenericName=Terminal
+Comment=A terminal emulator that looks like an old CRT monitor
+Exec=retroterm
+Icon=retroterm
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;crt;retro;command;prompt;
+StartupWMClass=retroterm
+StartupNotify=true
+Actions=amber;white;color;
+
+[Desktop Action amber]
+Name=New Amber Window
+Exec=retroterm --phosphor amber
+
+[Desktop Action white]
+Name=New White Window
+Exec=retroterm --phosphor white
+
+[Desktop Action color]
+Name=New Color Window
+Exec=retroterm --phosphor color

@@ -22,7 +22,7 @@ pub struct Instance {
 
 // ---------------------------------------------------------------- palette
 
-/// Classic IBM VGA 16-colour palette plus the xterm 256 cube.
+/// Classic IBM VGA 16-color palette plus the xterm 256 cube.
 pub struct Palette([Rgb; 269]);
 
 impl Default for Palette {
@@ -74,7 +74,7 @@ fn dim(c: Rgb) -> Rgb {
 }
 
 impl Palette {
-    /// Colour at `index`, honouring OSC overrides held by the terminal.
+    /// Color at `index`, honoring OSC overrides held by the terminal.
     pub fn get(&self, colors: &Colors, index: usize) -> Rgb {
         colors[index].unwrap_or(self.0[index])
     }
@@ -252,7 +252,7 @@ pub fn build<T: EventListener>(
     out
 }
 
-/// Draw the context menu on top of the terminal (Turbo Vision colours).
+/// Draw the context menu on top of the terminal (Turbo Vision colors).
 pub fn draw_menu(menu: &Menu, raster: &mut FontRaster, layout: &Layout, out: &mut FrameCells) {
     const BG: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
     const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
