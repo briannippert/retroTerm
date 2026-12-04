@@ -138,6 +138,47 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: Mods, app_cursor: bool) -
     }
 }
 
+/// Button codes for xterm mouse reports.
+pub mod mouse_btn {
+    pub const LEFT: u8 = 0;
+    pub const MIDDLE: u8 = 1;
+    pub const RIGHT: u8 = 2;
+    /// "No button" (legacy release / plain motion).
+    pub const NONE: u8 = 3;
+    pub const WHEEL_UP: u8 = 64;
+    pub const WHEEL_DOWN: u8 = 65;
+}
+
+/// Encode an xterm mouse report for a 0-based viewport cell.
+///
+/// `pressed` is false for a release; `motion` marks drag/move reports.
+/// Returns `None` when the legacy encoding can't represent the position.
+pub fn encode_mouse(
+    button: u8,
+    pressed: bool,
+    motion: bool,
+    col: usize,
+    row: usize,
+    mods: Mods,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let modifiers = 4 * mods.shift as u8 + 8 * mods.alt as u8 + 16 * mods.ctrl as u8;
+    let motion_bit = if motion { 32 } else { 0 };
+    if sgr {
+        let cb = button + modifiers + motion_bit;
+        let fin = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{cb};{};{}{fin}", col + 1, row + 1).into_bytes());
+    }
+    // Legacy X10/normal encoding: releases are reported as button 3.
+    let b = if pressed { button } else { mouse_btn::NONE };
+    let cb = 32 + b + modifiers + motion_bit;
+    let (x, y) = (col + 1 + 32, row + 1 + 32);
+    if x > 255 || y > 255 {
+        return None;
+    }
+    Some(vec![0x1b, b'[', b'M', cb, x as u8, y as u8])
+}
+
 /// Prepare clipboard text for the PTY.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
@@ -265,6 +306,33 @@ mod tests {
             b"\x1b[24;2~"
         );
         assert!(encode_key(&k(NamedKey::Shift), None, SHIFT, false).is_none());
+    }
+
+    #[test]
+    fn mouse_sgr() {
+        let m = |b, p, mo, c, r, mods| encode_mouse(b, p, mo, c, r, mods, true).unwrap();
+        assert_eq!(m(mouse_btn::LEFT, true, false, 0, 0, NONE), b"\x1b[<0;1;1M");
+        assert_eq!(
+            m(mouse_btn::LEFT, false, false, 9, 4, NONE),
+            b"\x1b[<0;10;5m"
+        );
+        assert_eq!(
+            m(mouse_btn::RIGHT, true, false, 299, 99, CTRL),
+            b"\x1b[<18;300;100M"
+        );
+        assert_eq!(m(mouse_btn::LEFT, true, true, 1, 1, NONE), b"\x1b[<32;2;2M");
+        assert_eq!(
+            m(mouse_btn::WHEEL_UP, true, false, 0, 0, SHIFT),
+            b"\x1b[<68;1;1M"
+        );
+    }
+
+    #[test]
+    fn mouse_legacy() {
+        let m = |b, p, c, r| encode_mouse(b, p, false, c, r, NONE, false);
+        assert_eq!(m(mouse_btn::LEFT, true, 0, 0).unwrap(), b"\x1b[M !!");
+        assert_eq!(m(mouse_btn::LEFT, false, 2, 3).unwrap(), b"\x1b[M##$");
+        assert!(m(mouse_btn::LEFT, true, 300, 0).is_none());
     }
 
     #[test]

@@ -7,6 +7,32 @@ use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use anyhow::{Context, Result};
 
 pub const ATLAS_SIZE: u32 = 2048;
+/// Horizontal shift per pixel of height for synthesized italics.
+const ITALIC_SLANT: f32 = 0.2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Shear a `w`x`h` coverage bitmap so rows above `baseline` (measured in
+/// rows from the top) lean right. Returns (bitmap, new width, x offset).
+fn shear(buf: &[u8], w: u32, h: u32, baseline: f32, slant: f32) -> (Vec<u8>, u32, i32) {
+    let shift = |y: u32| ((baseline - y as f32 - 0.5) * slant).round() as i32;
+    let (lo, hi) = (0..h)
+        .map(shift)
+        .fold((i32::MAX, i32::MIN), |(lo, hi), s| (lo.min(s), hi.max(s)));
+    let nw = w + (hi - lo) as u32;
+    let mut out = vec![0u8; (nw * h) as usize];
+    for y in 0..h {
+        let dx = (shift(y) - lo) as u32;
+        let src = (y * w) as usize;
+        let dst = (y * nw + dx) as usize;
+        out[dst..dst + w as usize].copy_from_slice(&buf[src..src + w as usize]);
+    }
+    (out, nw, lo)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Glyph {
@@ -24,7 +50,7 @@ pub struct FontRaster {
     pub cell_w: f32,
     pub cell_h: f32,
     ascent: f32,
-    cache: HashMap<(char, bool), Option<Glyph>>,
+    cache: HashMap<(char, Style), Option<Glyph>>,
     pub pixels: Vec<u8>,
     pub dirty: bool,
     shelf_x: u32,
@@ -90,25 +116,25 @@ impl FontRaster {
     }
 
     /// Look up (rasterizing on first use) the glyph for `c`. `None` = blank.
-    pub fn glyph(&mut self, c: char, bold: bool) -> Option<Glyph> {
-        if let Some(g) = self.cache.get(&(c, bold)) {
+    pub fn glyph(&mut self, c: char, style: Style) -> Option<Glyph> {
+        if let Some(g) = self.cache.get(&(c, style)) {
             return *g;
         }
-        let g = match self.rasterize(c, bold) {
+        let g = match self.rasterize(c, style) {
             Ok(g) => g,
             Err(()) => {
                 // Atlas full: start over. Glyphs already emitted this frame
                 // may be wrong for one frame, which is acceptable.
                 log::debug!("glyph atlas full, clearing");
                 self.clear();
-                self.rasterize(c, bold).unwrap_or(None)
+                self.rasterize(c, style).unwrap_or(None)
             }
         };
-        self.cache.insert((c, bold), g);
+        self.cache.insert((c, style), g);
         g
     }
 
-    fn rasterize(&mut self, c: char, bold: bool) -> Result<Option<Glyph>, ()> {
+    fn rasterize(&mut self, c: char, style: Style) -> Result<Option<Glyph>, ()> {
         if c == ' ' || c == '\0' {
             return Ok(None);
         }
@@ -138,7 +164,7 @@ impl FontRaster {
             }
         });
         // Fake bold: smear one pixel to the right.
-        let (buf, w) = if bold {
+        let (buf, w) = if style.bold {
             let nw = w + 1;
             let mut out = vec![0u8; (nw * h) as usize];
             for y in 0..h {
@@ -157,6 +183,16 @@ impl FontRaster {
             (buf, w)
         };
 
+        // Fake italic: shear rows around the baseline.
+        let mut offset_x = b.min.x;
+        let (buf, w) = if style.italic {
+            let (out, nw, dx) = shear(&buf, w, h, self.ascent - b.min.y, ITALIC_SLANT);
+            offset_x += dx as f32;
+            (out, nw)
+        } else {
+            (buf, w)
+        };
+
         let (ax, ay) = self.alloc(w, h)?;
         for y in 0..h {
             let dst = ((ay + y) * ATLAS_SIZE + ax) as usize;
@@ -166,7 +202,7 @@ impl FontRaster {
         self.dirty = true;
         Ok(Some(Glyph {
             uv: [ax as f32, ay as f32, (ax + w) as f32, (ay + h) as f32],
-            offset: [b.min.x, b.min.y],
+            offset: [offset_x, b.min.y],
             size: [w as f32, h as f32],
         }))
     }
@@ -188,5 +224,33 @@ impl FontRaster {
         self.shelf_x += w + PAD;
         self.shelf_h = self.shelf_h.max(h);
         Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shear_leans_right_above_baseline() {
+        // 1px-wide vertical bar, 10 rows, baseline at the bottom.
+        let buf = vec![255u8; 10];
+        let (out, nw, dx) = shear(&buf, 1, 10, 10.0, 0.2);
+        assert_eq!(dx, 0);
+        assert_eq!(nw, 3);
+        let col = |y: u32| {
+            (0..nw)
+                .find(|&x| out[(y * nw + x) as usize] == 255)
+                .unwrap()
+        };
+        assert!(col(0) > col(9), "top row should sit right of bottom row");
+        assert_eq!(out.iter().filter(|&&v| v == 255).count(), 10);
+    }
+
+    #[test]
+    fn shear_descender_moves_left() {
+        let buf = vec![255u8; 10];
+        let (_, _, dx) = shear(&buf, 1, 10, 5.0, 0.2);
+        assert!(dx < 0);
     }
 }

@@ -36,13 +36,18 @@ The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr
 | Shift+PgUp / PgDn / Home / End | Scrollback |
 | F11 | Fullscreen |
 
-Mouse selection follows the screen curvature, so you select what you see.
 
 ## Screenshots for debugging
 
 `RETROTERM_SCREENSHOT=out.png` writes one rendered frame to `out.png` and then exits. The capture happens after `RETROTERM_SCREENSHOT_DELAY` seconds (default 2.5). This is how the images above were made.
 
+## Mouse
+
+* **Selection:** drag to select. Double-click selects a word and triple-click selects a line. Selection follows the screen curvature, so you select what you see.
+* **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
+* **Focus reporting** (mode 1004) is supported.
+
 ## Limitations
 
-* Mouse reporting to applications (e.g. clicking in `htop` or vim's `mouse=a`) isn't implemented yet. The wheel still scrolls in alt-screen apps by sending arrow keys.
-* Italic text and ligatures aren't rendered. Bold is synthesized from the regular face.
+* Bold and italic are synthesized from the regular face (pixel-smear and shear).
+* No ligatures, and no Kitty keyboard protocol.

@@ -7,7 +7,7 @@ use alacritty_terminal::term::{Term, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use bytemuck::{Pod, Zeroable};
 
-use super::atlas::{ATLAS_SIZE, FontRaster};
+use super::atlas::{ATLAS_SIZE, FontRaster, Style};
 use super::{Layout, SCENE_FORMAT};
 
 #[repr(C)]
@@ -222,7 +222,13 @@ pub fn build<T: EventListener>(
         if cell.c != ' '
             && cell.c != '\t'
             && !cell.flags.contains(Flags::HIDDEN)
-            && let Some(g) = raster.glyph(cell.c, cell.flags.contains(Flags::BOLD))
+            && let Some(g) = raster.glyph(
+                cell.c,
+                Style {
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                },
+            )
         {
             out.fg.push(Instance {
                 rect: [x + g.offset[0], y + g.offset[1], g.size[0], g.size[1]],

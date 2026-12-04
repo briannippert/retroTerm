@@ -19,13 +19,14 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::config::{Config, CrtConfig};
-use crate::input::{Mods, encode_key, encode_paste};
+use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
 use crate::render::atlas::FontRaster;
 use crate::render::crt::CrtUniforms;
 use crate::render::grid::{self, CursorStyle, Palette};
 use crate::render::{Layout, OVERSCAN, Renderer, crt_map};
 use crate::session::{Session, TermSize, UserEvent};
 
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BLINK: Duration = Duration::from_millis(530);
 const POWER_ON_SECS: f32 = 0.9;
 const POWER_OFF_SECS: f32 = 0.75;
@@ -86,6 +87,10 @@ struct State {
     focused: bool,
     mouse: PhysicalPosition<f64>,
     selecting: bool,
+    click_count: u8,
+    last_click: Option<(Instant, (usize, usize))>,
+    held_button: Option<u8>,
+    last_report_cell: Option<(usize, usize)>,
     scroll_acc: f64,
     clipboard: Option<arboard::Clipboard>,
     start: Instant,
@@ -173,6 +178,10 @@ impl App {
             focused: true,
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
+            click_count: 0,
+            last_click: None,
+            held_button: None,
+            last_report_cell: None,
             scroll_acc: 0.0,
             clipboard,
             start: now,
@@ -387,8 +396,9 @@ impl State {
 
     // ------------------------------------------------------------ mouse
 
-    /// Terminal grid point under the mouse, following the CRT warp.
-    fn mouse_point(&self) -> (Point, Side) {
+    /// Viewport cell under the mouse, following the CRT warp:
+    /// (column, row, past the cell midpoint).
+    fn mouse_cell(&self) -> (usize, usize, bool) {
         let (w, h) = self.renderer.size();
         let uv = [
             self.mouse.x as f32 / w as f32,
@@ -399,18 +409,85 @@ impl State {
         } else {
             uv
         };
-        let (col, row, right) = self.layout.cell_at(t[0] * w as f32, t[1] * h as f32);
+        self.layout.cell_at(t[0] * w as f32, t[1] * h as f32)
+    }
+
+    /// Terminal grid point under the mouse (accounts for scrollback).
+    fn mouse_point(&self) -> (Point, Side) {
+        let (col, row, right) = self.mouse_cell();
         let offset = self.session.term.lock().grid().display_offset();
         let point = viewport_to_point(offset, Point::new(row, Column(col)));
         (point, if right { Side::Right } else { Side::Left })
     }
 
+    /// Whether mouse events go to the application. Shift overrides, so
+    /// text can still be selected inside mouse-aware programs.
+    fn reporting_mouse(&self) -> bool {
+        !self.mods.shift_key()
+            && self
+                .session
+                .term
+                .lock()
+                .mode()
+                .intersects(TermMode::MOUSE_MODE)
+    }
+
+    fn report_mouse(&self, button: u8, pressed: bool, motion: bool) {
+        let (col, row, _) = self.mouse_cell();
+        let sgr = self
+            .session
+            .term
+            .lock()
+            .mode()
+            .contains(TermMode::SGR_MOUSE);
+        if let Some(bytes) = encode_mouse(
+            button,
+            pressed,
+            motion,
+            col,
+            row,
+            Mods::from(self.mods),
+            sgr,
+        ) {
+            self.session.write(bytes);
+        }
+    }
+
     fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        let code = match button {
+            MouseButton::Left => mouse_btn::LEFT,
+            MouseButton::Middle => mouse_btn::MIDDLE,
+            MouseButton::Right => mouse_btn::RIGHT,
+            _ => return,
+        };
+        let pressed = state == ElementState::Pressed;
+
+        if self.reporting_mouse() {
+            self.held_button = pressed.then_some(code);
+            let (c, r, _) = self.mouse_cell();
+            self.last_report_cell = Some((c, r));
+            self.report_mouse(code, pressed, false);
+            return;
+        }
+
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
+                let now = Instant::now();
+                let (col, row, _) = self.mouse_cell();
+                self.click_count = match self.last_click {
+                    Some((t, cell)) if now - t < DOUBLE_CLICK && cell == (col, row) => {
+                        self.click_count % 3 + 1
+                    }
+                    _ => 1,
+                };
+                self.last_click = Some((now, (col, row)));
+                let ty = match self.click_count {
+                    2 => SelectionType::Semantic,
+                    3 => SelectionType::Lines,
+                    _ => SelectionType::Simple,
+                };
                 let (point, side) = self.mouse_point();
-                self.session.term.lock().selection =
-                    Some(Selection::new(SelectionType::Simple, point, side));
+                self.session.term.lock().selection = Some(Selection::new(ty, point, side));
                 self.selecting = true;
                 self.damage();
             }
@@ -430,6 +507,26 @@ impl State {
 
     fn on_mouse_move(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse = pos;
+        if self.held_button.is_some() || self.reporting_mouse() {
+            let mode = *self.session.term.lock().mode();
+            let (c, r, _) = self.mouse_cell();
+            let cell = (c, r);
+            if self.last_report_cell == Some(cell) {
+                return;
+            }
+            let report = match self.held_button {
+                Some(b) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+                    Some(b)
+                }
+                None if mode.contains(TermMode::MOUSE_MOTION) => Some(mouse_btn::NONE),
+                _ => None,
+            };
+            if let Some(b) = report {
+                self.last_report_cell = Some(cell);
+                self.report_mouse(b, true, true);
+            }
+            return;
+        }
         if self.selecting {
             let (point, side) = self.mouse_point();
             if let Some(sel) = self.session.term.lock().selection.as_mut() {
@@ -450,6 +547,19 @@ impl State {
             return;
         }
         self.scroll_acc -= whole as f64;
+
+        if self.reporting_mouse() {
+            let b = if whole > 0 {
+                mouse_btn::WHEEL_UP
+            } else {
+                mouse_btn::WHEEL_DOWN
+            };
+            for _ in 0..whole.unsigned_abs() {
+                self.report_mouse(b, true, false);
+            }
+            return;
+        }
+
         let mut term = self.session.term.lock();
         let mode = *term.mode();
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
@@ -652,6 +762,19 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => st.mods = m.state(),
             WindowEvent::Focused(f) => {
                 st.focused = f;
+                if st
+                    .session
+                    .term
+                    .lock()
+                    .mode()
+                    .contains(TermMode::FOCUS_IN_OUT)
+                {
+                    st.session
+                        .write(if f { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
+                }
+                if !f {
+                    st.held_button = None;
+                }
                 st.damage();
             }
             WindowEvent::KeyboardInput { event, .. } => st.on_key(&event),
