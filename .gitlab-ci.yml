@@ -5,6 +5,10 @@
 #   windows   cross-compiled with mingw-w64, .zip  docker runner (untagged)
 #   macos     test, universal .app in a .dmg      Mac shell runner (tag: macos)
 #   release   upload packages, create the Release (tags only)
+#
+# Versions: packaging/ci-version.sh stamps MAJOR.MINOR.<pipeline number> into
+# Cargo.toml before each build (or X.Y.Z from a vX.Y.Z tag), so every
+# pipeline produces a higher version. Bump MAJOR.MINOR in Cargo.toml by hand.
 
 stages:
   - build
@@ -33,6 +37,7 @@ variables:
   before_script:
     - export PATH="/usr/local/cargo/bin:$PATH"
     - rustc --version
+    - packaging/ci-version.sh
 
 linux:
   extends: .docker-rust
@@ -101,6 +106,7 @@ macos:
     - rustup update stable --no-self-update
     - rustup target add aarch64-apple-darwin x86_64-apple-darwin
     - rustc --version
+    - packaging/ci-version.sh
   script:
     - cargo test --locked
     - packaging/macos/build-macos.sh
