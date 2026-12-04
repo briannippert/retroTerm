@@ -12,10 +12,14 @@ const DEFAULT_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
 ];
 
-/// Fallback font used for characters the primary font lacks.
+/// Fallback fonts, tried in order, for characters the primary font lacks.
 const DEFAULT_FALLBACKS: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
 ];
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -65,11 +69,14 @@ impl FontConfig {
             .or_else(|| first_existing(DEFAULT_FONTS))
     }
 
-    pub fn resolve_fallback(&self) -> Option<PathBuf> {
+    /// The configured fallback (if any) followed by the default chain.
+    pub fn resolve_fallbacks(&self) -> Vec<PathBuf> {
         self.fallback
-            .clone()
+            .iter()
+            .cloned()
+            .chain(DEFAULT_FALLBACKS.iter().map(PathBuf::from))
             .filter(|p| p.exists())
-            .or_else(|| first_existing(DEFAULT_FALLBACKS))
+            .collect()
     }
 }
 

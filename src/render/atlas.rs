@@ -45,7 +45,7 @@ pub struct Glyph {
 
 pub struct FontRaster {
     primary: FontVec,
-    fallback: Option<FontVec>,
+    fallbacks: Vec<FontVec>,
     pub px: f32,
     pub cell_w: f32,
     pub cell_h: f32,
@@ -64,18 +64,21 @@ fn load(path: &Path) -> Result<FontVec> {
 }
 
 impl FontRaster {
-    pub fn new(primary: &Path, fallback: Option<&Path>, px: f32) -> Result<Self> {
+    pub fn new(primary: &Path, fallbacks: &[std::path::PathBuf], px: f32) -> Result<Self> {
         let primary = load(primary)?;
-        let fallback = fallback.and_then(|p| match load(p) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                log::warn!("fallback font unavailable: {e:#}");
-                None
-            }
-        });
+        let fallbacks = fallbacks
+            .iter()
+            .filter_map(|p| match load(p) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    log::warn!("fallback font unavailable: {e:#}");
+                    None
+                }
+            })
+            .collect();
         let mut r = FontRaster {
             primary,
-            fallback,
+            fallbacks,
             px,
             cell_w: 0.0,
             cell_h: 0.0,
@@ -138,12 +141,29 @@ impl FontRaster {
         if c == ' ' || c == '\0' {
             return Ok(None);
         }
-        let font = if self.primary.glyph_id(c).0 != 0 {
+        // Graph/meter characters are drawn procedurally so they tile
+        // seamlessly and never depend on font coverage.
+        let (cw, ch) = (self.cell_w as u32, self.cell_h as u32);
+        if let Some(buf) = builtin_glyph(c, cw, ch) {
+            let (ax, ay) = self.alloc(cw, ch)?;
+            self.blit(ax, ay, &buf, cw, ch);
+            return Ok(Some(Glyph {
+                uv: [ax as f32, ay as f32, (ax + cw) as f32, (ay + ch) as f32],
+                offset: [0.0, 0.0],
+                size: [cw as f32, ch as f32],
+            }));
+        }
+
+        let has = |f: &FontVec| f.glyph_id(c).0 != 0;
+        let font = if has(&self.primary) {
             &self.primary
-        } else if let Some(fb) = self.fallback.as_ref().filter(|f| f.glyph_id(c).0 != 0) {
+        } else if let Some(fb) = self.fallbacks.iter().find(|f| has(f)) {
             fb
         } else {
-            &self.primary
+            // No font has it: leave the cell blank rather than drawing the
+            // primary font's "missing glyph" (a '?' in the VGA fonts).
+            log::debug!("no font covers U+{:04X}", c as u32);
+            return Ok(None);
         };
         let glyph = font
             .glyph_id(c)
@@ -194,17 +214,21 @@ impl FontRaster {
         };
 
         let (ax, ay) = self.alloc(w, h)?;
+        self.blit(ax, ay, &buf, w, h);
+        Ok(Some(Glyph {
+            uv: [ax as f32, ay as f32, (ax + w) as f32, (ay + h) as f32],
+            offset: [offset_x, b.min.y],
+            size: [w as f32, h as f32],
+        }))
+    }
+
+    fn blit(&mut self, ax: u32, ay: u32, buf: &[u8], w: u32, h: u32) {
         for y in 0..h {
             let dst = ((ay + y) * ATLAS_SIZE + ax) as usize;
             let src = (y * w) as usize;
             self.pixels[dst..dst + w as usize].copy_from_slice(&buf[src..src + w as usize]);
         }
         self.dirty = true;
-        Ok(Some(Glyph {
-            uv: [ax as f32, ay as f32, (ax + w) as f32, (ay + h) as f32],
-            offset: [offset_x, b.min.y],
-            size: [w as f32, h as f32],
-        }))
     }
 
     fn alloc(&mut self, w: u32, h: u32) -> Result<(u32, u32), ()> {
@@ -227,9 +251,123 @@ impl FontRaster {
     }
 }
 
+/// Cell-sized bitmaps for braille patterns (U+2800–U+28FF) and block
+/// elements (U+2580–U+259F, except the ░▒▓ shades, which the font draws).
+fn builtin_glyph(c: char, w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; (w * h) as usize];
+    // Fill the fractional rectangle [x0,x1) x [y0,y1) of the cell.
+    let mut fill = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let (px0, px1) = (
+            (x0 * w as f32).round() as u32,
+            (x1 * w as f32).round() as u32,
+        );
+        let (py0, py1) = (
+            (y0 * h as f32).round() as u32,
+            (y1 * h as f32).round() as u32,
+        );
+        for y in py0..py1.min(h) {
+            for x in px0..px1.min(w) {
+                buf[(y * w + x) as usize] = 255;
+            }
+        }
+    };
+    let cp = c as u32;
+    match cp {
+        0x2800..=0x28FF => {
+            // Dot numbering: bits 0-2 = left column rows 0-2, bits 3-5 =
+            // right column rows 0-2, bit 6 = left row 3, bit 7 = right row 3.
+            const DOTS: [(u32, u32); 8] = [
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (1, 0),
+                (1, 1),
+                (1, 2),
+                (0, 3),
+                (1, 3),
+            ];
+            let bits = cp - 0x2800;
+            // Square dots filling ~80% of each 1/2 x 1/4 sub-cell.
+            let (dw, dh) = (0.5, 0.25);
+            let size = (dw * w as f32).min(dh * h as f32) * 0.8;
+            let (sx, sy) = (size / w as f32, size / h as f32);
+            for (i, (col, row)) in DOTS.iter().enumerate() {
+                if bits & (1 << i) != 0 {
+                    let cx = (*col as f32 + 0.5) * dw;
+                    let cy = (*row as f32 + 0.5) * dh;
+                    fill(cx - sx / 2.0, cy - sy / 2.0, cx + sx / 2.0, cy + sy / 2.0);
+                }
+            }
+        }
+        0x2580 => fill(0.0, 0.0, 1.0, 0.5),
+        0x2581..=0x2588 => fill(0.0, 1.0 - (cp - 0x2580) as f32 / 8.0, 1.0, 1.0),
+        0x2589..=0x258F => fill(0.0, 0.0, (0x2590 - cp) as f32 / 8.0, 1.0),
+        0x2590 => fill(0.5, 0.0, 1.0, 1.0),
+        0x2594 => fill(0.0, 0.0, 1.0, 0.125),
+        0x2595 => fill(0.875, 0.0, 1.0, 1.0),
+        0x2596..=0x259F => {
+            // Quadrants: upper-left, upper-right, lower-left, lower-right.
+            let q: [bool; 4] = match cp {
+                0x2596 => [false, false, true, false],
+                0x2597 => [false, false, false, true],
+                0x2598 => [true, false, false, false],
+                0x2599 => [true, false, true, true],
+                0x259A => [true, false, false, true],
+                0x259B => [true, true, true, false],
+                0x259C => [true, true, false, true],
+                0x259D => [false, true, false, false],
+                0x259E => [false, true, true, false],
+                _ => [false, true, true, true],
+            };
+            let rects = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)];
+            for (on, (x, y)) in q.iter().zip(rects) {
+                if *on {
+                    fill(x, y, x + 0.5, y + 0.5);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coverage(buf: &[u8]) -> usize {
+        buf.iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn braille_dots() {
+        let (w, h) = (16, 32);
+        assert_eq!(coverage(&builtin_glyph('\u{2800}', w, h).unwrap()), 0);
+        let one = coverage(&builtin_glyph('\u{2801}', w, h).unwrap());
+        assert!(one > 0);
+        assert_eq!(coverage(&builtin_glyph('\u{28FF}', w, h).unwrap()), one * 8);
+        // Dot 1 is top-left: its pixels are in the top-left quarter.
+        let b = builtin_glyph('\u{2801}', w, h).unwrap();
+        for (i, v) in b.iter().enumerate() {
+            if *v > 0 {
+                assert!((i as u32 % w) < w / 2 && (i as u32 / w) < h / 4);
+            }
+        }
+    }
+
+    #[test]
+    fn block_elements() {
+        let (w, h) = (16, 32);
+        let full = coverage(&builtin_glyph('█', w, h).unwrap());
+        assert_eq!(full, (w * h) as usize);
+        assert_eq!(coverage(&builtin_glyph('▄', w, h).unwrap()), full / 2);
+        assert_eq!(coverage(&builtin_glyph('▁', w, h).unwrap()), full / 8);
+        assert_eq!(coverage(&builtin_glyph('▌', w, h).unwrap()), full / 2);
+        assert_eq!(coverage(&builtin_glyph('▏', w, h).unwrap()), full / 8);
+        assert_eq!(coverage(&builtin_glyph('▙', w, h).unwrap()), full * 3 / 4);
+        assert!(builtin_glyph('▒', w, h).is_none());
+        assert!(builtin_glyph('a', w, h).is_none());
+    }
 
     #[test]
     fn shear_leans_right_above_baseline() {

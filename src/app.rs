@@ -125,8 +125,8 @@ impl App {
             .resolve_path()
             .context("no usable font found; set [font] path in the config")?;
         log::info!("font: {}", font_path.display());
-        let fallback = self.cfg.font.resolve_fallback();
-        let mut raster = FontRaster::new(&font_path, fallback.as_deref(), self.cfg.font.size)?;
+        let fallbacks = self.cfg.font.resolve_fallbacks();
+        let mut raster = FontRaster::new(&font_path, &fallbacks, self.cfg.font.size)?;
 
         let (w, h) = Layout::window_size_for(
             self.cfg.window.columns,
