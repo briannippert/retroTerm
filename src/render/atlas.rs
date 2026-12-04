@@ -50,7 +50,8 @@ pub struct FontRaster {
     pub cell_w: f32,
     pub cell_h: f32,
     ascent: f32,
-    cache: HashMap<(char, Style), Option<Glyph>>,
+    /// Keyed by (char, style, pixel size) so several text sizes share one atlas.
+    cache: HashMap<(char, Style, u16), Option<Glyph>>,
     pub pixels: Vec<u8>,
     pub dirty: bool,
     shelf_x: u32,
@@ -97,16 +98,24 @@ impl FontRaster {
     pub fn set_size(&mut self, px: f32) {
         let px = px.clamp(6.0, 200.0);
         self.px = px;
+        let (cw, ch, ascent) = self.metrics(px);
+        self.cell_w = cw;
+        self.cell_h = ch;
+        self.ascent = ascent;
+        self.clear();
+    }
+
+    /// Cell width, cell height and baseline for text at `px`.
+    pub fn metrics(&self, px: f32) -> (f32, f32, f32) {
         let scaled = self.primary.as_scaled(PxScale::from(px));
-        self.cell_w = scaled
+        let cw = scaled
             .h_advance(self.primary.glyph_id('M'))
             .round()
             .max(1.0);
-        self.cell_h = (scaled.ascent() - scaled.descent() + scaled.line_gap())
+        let ch = (scaled.ascent() - scaled.descent() + scaled.line_gap())
             .round()
             .max(1.0);
-        self.ascent = scaled.ascent().round();
-        self.clear();
+        (cw, ch, scaled.ascent().round())
     }
 
     fn clear(&mut self) {
@@ -118,32 +127,40 @@ impl FontRaster {
         self.dirty = true;
     }
 
-    /// Look up (rasterizing on first use) the glyph for `c`. `None` = blank.
+    /// Look up (rasterizing on first use) the glyph for `c` at the
+    /// terminal's text size. `None` = blank.
     pub fn glyph(&mut self, c: char, style: Style) -> Option<Glyph> {
-        if let Some(g) = self.cache.get(&(c, style)) {
+        self.glyph_px(c, style, self.px)
+    }
+
+    /// Like [`glyph`](Self::glyph) but at an arbitrary pixel size.
+    pub fn glyph_px(&mut self, c: char, style: Style, px: f32) -> Option<Glyph> {
+        let key = (c, style, px.round() as u16);
+        if let Some(g) = self.cache.get(&key) {
             return *g;
         }
-        let g = match self.rasterize(c, style) {
+        let g = match self.rasterize(c, style, px) {
             Ok(g) => g,
             Err(()) => {
                 // Atlas full: start over. Glyphs already emitted this frame
                 // may be wrong for one frame, which is acceptable.
                 log::debug!("glyph atlas full, clearing");
                 self.clear();
-                self.rasterize(c, style).unwrap_or(None)
+                self.rasterize(c, style, px).unwrap_or(None)
             }
         };
-        self.cache.insert((c, style), g);
+        self.cache.insert(key, g);
         g
     }
 
-    fn rasterize(&mut self, c: char, style: Style) -> Result<Option<Glyph>, ()> {
+    fn rasterize(&mut self, c: char, style: Style, px: f32) -> Result<Option<Glyph>, ()> {
         if c == ' ' || c == '\0' {
             return Ok(None);
         }
         // Graph/meter characters are drawn procedurally so they tile
         // seamlessly and never depend on font coverage.
-        let (cw, ch) = (self.cell_w as u32, self.cell_h as u32);
+        let (cell_w, cell_h, ascent) = self.metrics(px);
+        let (cw, ch) = (cell_w as u32, cell_h as u32);
         if let Some(buf) = builtin_glyph(c, cw, ch) {
             let (ax, ay) = self.alloc(cw, ch)?;
             self.blit(ax, ay, &buf, cw, ch);
@@ -167,7 +184,7 @@ impl FontRaster {
         };
         let glyph = font
             .glyph_id(c)
-            .with_scale_and_position(PxScale::from(self.px), point(0.0, self.ascent));
+            .with_scale_and_position(PxScale::from(px), point(0.0, ascent));
         let Some(outlined) = font.outline_glyph(glyph) else {
             return Ok(None);
         };
@@ -206,7 +223,7 @@ impl FontRaster {
         // Fake italic: shear rows around the baseline.
         let mut offset_x = b.min.x;
         let (buf, w) = if style.italic {
-            let (out, nw, dx) = shear(&buf, w, h, self.ascent - b.min.y, ITALIC_SLANT);
+            let (out, nw, dx) = shear(&buf, w, h, ascent - b.min.y, ITALIC_SLANT);
             offset_x += dx as f32;
             (out, nw)
         } else {
@@ -337,6 +354,26 @@ mod tests {
 
     fn coverage(buf: &[u8]) -> usize {
         buf.iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn two_sizes_share_one_atlas() {
+        let font = std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf");
+        if !font.exists() {
+            return;
+        }
+        let mut r = FontRaster::new(font, &[], 32.0).unwrap();
+        let (cw16, ch16, _) = r.metrics(16.0);
+        assert!((cw16 * 2.0 - r.cell_w).abs() <= 1.0 && (ch16 * 2.0 - r.cell_h).abs() <= 1.0);
+        let big = r.glyph('A', Style::default()).unwrap();
+        let small = r.glyph_px('A', Style::default(), 16.0).unwrap();
+        assert!(small.size[1] < big.size[1]);
+        assert_ne!(small.uv, big.uv);
+        // Block elements fill exactly one cell at each size.
+        assert_eq!(
+            r.glyph_px('█', Style::default(), 16.0).unwrap().size,
+            [cw16, ch16]
+        );
     }
 
     #[test]

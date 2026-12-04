@@ -1,8 +1,14 @@
-//! Right-click context menu, drawn as a text-mode window in the CRT.
+//! Right-click menu: cascading text-mode panels drawn inside the CRT.
+//!
+//! Everything here is plain logic in "menu cells" and texture pixels, so it
+//! can be unit-tested; `render::grid::draw_overlay` turns [`DrawCmd`]s into
+//! GPU instances.
 
-use crate::config::Phosphor;
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::config::{CrtConfig, Param, Phosphor, Preset};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Copy,
     Paste,
@@ -10,194 +16,486 @@ pub enum Action {
     ClearScrollback,
     Phosphor(Phosphor),
     ToggleEffects,
+    ToggleAnimate,
+    TogglePowerOn,
+    ResetEffects,
+    SetParam(Param, f32),
+    Preset(Preset),
     FontLarger,
     FontSmaller,
     FontReset,
     ToggleFullscreen,
+    NewWindow,
+    SaveSettings,
+    About,
+    CloseMenu,
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelId {
+    Root,
+    Phosphor,
+    Effects,
+    Presets,
+    View,
+    About,
+    Toast,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    Check(bool),
+    Radio(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Swatch {
+    Solid([f32; 3]),
+    Rainbow,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub enum Entry {
-    Item {
-        label: &'static str,
+pub enum Item {
+    Action {
+        label: String,
         hint: &'static str,
         action: Action,
-        /// `Some` renders a check/radio mark.
-        checked: Option<bool>,
+        mark: Mark,
         enabled: bool,
+        swatch: Option<Swatch>,
     },
+    Submenu {
+        label: &'static str,
+        id: PanelId,
+    },
+    Slider {
+        param: Param,
+        value: f32,
+    },
+    Text(String),
     Separator,
 }
 
-impl Entry {
+impl Item {
     fn selectable(&self) -> bool {
-        matches!(self, Entry::Item { enabled: true, .. })
+        match self {
+            Item::Action { enabled, .. } => *enabled,
+            Item::Submenu { .. } | Item::Slider { .. } => true,
+            Item::Text(_) | Item::Separator => false,
+        }
+    }
+
+    fn label(&self) -> Option<&str> {
+        match self {
+            Item::Action { label, .. } => Some(label),
+            Item::Submenu { label, .. } => Some(label),
+            Item::Slider { param, .. } => Some(param.spec().0),
+            _ => None,
+        }
     }
 }
 
-/// Live state the menu reflects (check marks, enabled items).
+/// Live state the menu reflects (checks, radios, slider values).
+#[derive(Clone)]
 pub struct MenuContext {
     pub has_selection: bool,
     pub can_paste: bool,
-    pub phosphor: Phosphor,
-    pub effects: bool,
     pub fullscreen: bool,
+    pub crt: CrtConfig,
 }
 
-pub fn entries(ctx: &MenuContext) -> Vec<Entry> {
-    use Entry::{Item, Separator};
-    let item = |label, hint, action, checked, enabled| Item {
-        label,
+fn action(label: &str, hint: &'static str, action: Action) -> Item {
+    Item::Action {
+        label: label.to_string(),
         hint,
         action,
-        checked,
-        enabled,
-    };
-    let radio = |label, p: Phosphor| {
-        item(
+        mark: Mark::None,
+        enabled: true,
+        swatch: None,
+    }
+}
+
+fn marked(label: &str, hint: &'static str, act: Action, mark: Mark) -> Item {
+    Item::Action {
+        label: label.to_string(),
+        hint,
+        action: act,
+        mark,
+        enabled: true,
+        swatch: None,
+    }
+}
+
+fn with_enabled(item: Item, on: bool) -> Item {
+    match item {
+        Item::Action {
             label,
-            "",
-            Action::Phosphor(p),
-            Some(ctx.phosphor == p),
-            true,
-        )
-    };
-    vec![
-        item(
-            "Copy",
-            "Ctrl+Shift+C",
-            Action::Copy,
-            None,
-            ctx.has_selection,
-        ),
-        item("Paste", "Ctrl+Shift+V", Action::Paste, None, ctx.can_paste),
-        item("Select all", "", Action::SelectAll, None, true),
-        item("Clear scrollback", "", Action::ClearScrollback, None, true),
-        Separator,
-        radio("Green phosphor", Phosphor::Green),
-        radio("Amber phosphor", Phosphor::Amber),
-        radio("White phosphor", Phosphor::White),
-        radio("Color", Phosphor::Color),
-        item(
-            "CRT effects",
-            "Ctrl+Shift+E",
-            Action::ToggleEffects,
-            Some(ctx.effects),
-            true,
-        ),
-        Separator,
-        item(
-            "Larger text",
-            "Ctrl+Shift+=",
-            Action::FontLarger,
-            None,
-            true,
-        ),
-        item(
-            "Smaller text",
-            "Ctrl+Shift+-",
-            Action::FontSmaller,
-            None,
-            true,
-        ),
-        item(
-            "Reset text size",
-            "Ctrl+Shift+0",
-            Action::FontReset,
-            None,
-            true,
-        ),
-        item(
-            "Fullscreen",
-            "F11",
-            Action::ToggleFullscreen,
-            Some(ctx.fullscreen),
-            true,
-        ),
-        Separator,
-        item("Quit", "", Action::Quit, None, true),
-    ]
+            hint,
+            action,
+            mark,
+            swatch,
+            ..
+        } => Item::Action {
+            label,
+            hint,
+            action,
+            mark,
+            enabled: on,
+            swatch,
+        },
+        other => other,
+    }
 }
 
-pub struct Menu {
-    pub entries: Vec<Entry>,
-    /// Top-left cell of the frame, in viewport coordinates.
-    pub col: usize,
-    pub row: usize,
-    pub width: usize,
-    pub hover: Option<usize>,
+fn with_swatch(item: Item, s: Swatch) -> Item {
+    match item {
+        Item::Action {
+            label,
+            hint,
+            action,
+            mark,
+            enabled,
+            ..
+        } => Item::Action {
+            label,
+            hint,
+            action,
+            mark,
+            enabled,
+            swatch: Some(s),
+        },
+        other => other,
+    }
 }
 
-/// Columns: "│ √ Label    Hint │" = border, space, mark(2), label, gap, hint, space, border.
+/// Title and items for a panel.
+pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
+    let crt = &ctx.crt;
+    match id {
+        PanelId::Root => (
+            "retroTerm".into(),
+            vec![
+                with_enabled(
+                    action("Copy", "Ctrl+Shift+C", Action::Copy),
+                    ctx.has_selection,
+                ),
+                with_enabled(
+                    action("Paste", "Ctrl+Shift+V", Action::Paste),
+                    ctx.can_paste,
+                ),
+                action("Select all", "", Action::SelectAll),
+                action("Clear scrollback", "", Action::ClearScrollback),
+                Item::Separator,
+                Item::Submenu {
+                    label: "Phosphor",
+                    id: PanelId::Phosphor,
+                },
+                Item::Submenu {
+                    label: "Effects",
+                    id: PanelId::Effects,
+                },
+                Item::Submenu {
+                    label: "Presets",
+                    id: PanelId::Presets,
+                },
+                Item::Submenu {
+                    label: "View",
+                    id: PanelId::View,
+                },
+                Item::Separator,
+                action("New window", "", Action::NewWindow),
+                action("Save settings", "", Action::SaveSettings),
+                action("About retroTerm", "", Action::About),
+                action("Quit", "", Action::Quit),
+            ],
+        ),
+        PanelId::Phosphor => {
+            let mut items: Vec<Item> = [
+                Phosphor::Green,
+                Phosphor::Amber,
+                Phosphor::White,
+                Phosphor::Color,
+            ]
+            .into_iter()
+            .map(|p| {
+                let s = if p == Phosphor::Color {
+                    Swatch::Rainbow
+                } else {
+                    Swatch::Solid(p.rgb())
+                };
+                with_swatch(
+                    marked(
+                        p.label(),
+                        "",
+                        Action::Phosphor(p),
+                        Mark::Radio(crt.phosphor == p),
+                    ),
+                    s,
+                )
+            })
+            .collect();
+            items.push(Item::Separator);
+            items.push(marked(
+                "CRT effects",
+                "Ctrl+Shift+E",
+                Action::ToggleEffects,
+                Mark::Check(crt.enabled),
+            ));
+            ("Phosphor".into(), items)
+        }
+        PanelId::Effects => {
+            let mut items: Vec<Item> = Param::ALL
+                .iter()
+                .map(|&p| Item::Slider {
+                    param: p,
+                    value: p.get(crt),
+                })
+                .collect();
+            items.push(Item::Separator);
+            items.push(marked(
+                "Animate flicker & noise",
+                "",
+                Action::ToggleAnimate,
+                Mark::Check(crt.animate),
+            ));
+            items.push(marked(
+                "Power on/off animation",
+                "",
+                Action::TogglePowerOn,
+                Mark::Check(crt.power_on),
+            ));
+            items.push(action("Reset to defaults", "", Action::ResetEffects));
+            ("Effects".into(), items)
+        }
+        PanelId::Presets => (
+            "Presets".into(),
+            Preset::ALL
+                .iter()
+                .map(|&p| {
+                    marked(
+                        p.label(),
+                        "",
+                        Action::Preset(p),
+                        Mark::Radio(p.matches(crt)),
+                    )
+                })
+                .collect(),
+        ),
+        PanelId::View => (
+            "View".into(),
+            vec![
+                action("Larger text", "Ctrl+Shift+=", Action::FontLarger),
+                action("Smaller text", "Ctrl+Shift+-", Action::FontSmaller),
+                action("Reset text size", "Ctrl+Shift+0", Action::FontReset),
+                Item::Separator,
+                marked(
+                    "Fullscreen",
+                    "F11",
+                    Action::ToggleFullscreen,
+                    Mark::Check(ctx.fullscreen),
+                ),
+            ],
+        ),
+        PanelId::About => (
+            "About".into(),
+            vec![
+                Item::Text(format!("retroTerm {}", env!("CARGO_PKG_VERSION"))),
+                Item::Text("A terminal emulator in a CRT.".into()),
+                Item::Separator,
+                Item::Text("Right-click, Ctrl+Shift+M  Menu".into()),
+                Item::Text("Ctrl+Shift+C / V      Copy / paste".into()),
+                Item::Text("Ctrl+Shift+P          Next phosphor".into()),
+                Item::Text("Ctrl+Shift+E          Effects on/off".into()),
+                Item::Text("Ctrl+Shift+= - 0      Text size".into()),
+                Item::Text("Shift+PgUp / PgDn     Scrollback".into()),
+                Item::Text("Shift+drag            Select in apps".into()),
+                Item::Text("F11                   Fullscreen".into()),
+                Item::Separator,
+                action("OK", "", Action::CloseMenu),
+            ],
+        ),
+        PanelId::Toast => (String::new(), Vec::new()),
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
 const MARK_W: usize = 2;
 const GAP: usize = 3;
+pub const BAR_W: usize = 10;
+const VALUE_W: usize = 6;
 
-impl Menu {
-    /// Open at the clicked cell, shifted to stay inside a `cols` x `rows` grid.
-    pub fn open(entries: Vec<Entry>, col: usize, row: usize, cols: usize, rows: usize) -> Self {
-        let label_w = entries.iter().map(|e| match e {
-            Entry::Item { label, .. } => label.chars().count(),
-            Entry::Separator => 0,
-        });
-        let hint_w = entries.iter().map(|e| match e {
-            Entry::Item { hint, .. } => hint.chars().count(),
-            Entry::Separator => 0,
-        });
-        let width =
-            1 + 1 + MARK_W + label_w.max().unwrap_or(0) + GAP + hint_w.max().unwrap_or(0) + 1 + 1;
-        let height = entries.len() + 2;
-        let col = if col + width > cols {
-            cols.saturating_sub(width)
-        } else {
-            col
-        };
-        let row = if row + height > rows {
-            rows.saturating_sub(height)
-        } else {
-            row
-        };
-        Menu {
-            entries,
-            col,
-            row,
-            width,
-            hover: None,
+/// Width of the slider label column (longest slider label).
+fn slider_label_w() -> usize {
+    Param::ALL
+        .iter()
+        .map(|p| p.spec().0.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Value text shown after a slider bar.
+pub fn format_value(param: Param, v: f32) -> String {
+    match param {
+        Param::Afterglow => format!("{:.0}ms", v * 1000.0),
+        Param::Fringe => format!("{v:.1}px"),
+        Param::Brightness => format!("{:.0}%", v * 100.0),
+        _ => {
+            let (_, min, max, _) = param.spec();
+            format!("{:.0}%", (v - min) / (max - min) * 100.0)
         }
+    }
+}
+
+/// Screen-space parameters for placing panels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub cell_w: f32,
+    pub cell_h: f32,
+    /// Allowed area in texture pixels: x0, y0, x1, y1.
+    pub bounds: [f32; 4],
+}
+
+pub struct Panel {
+    pub id: PanelId,
+    pub title: String,
+    pub items: Vec<Item>,
+    /// Width in menu cells, including the frame.
+    pub width: usize,
+    /// Top-left in texture pixels.
+    pub x: f32,
+    pub y: f32,
+    pub hover: Option<usize>,
+    /// Accelerator per item: index of the underlined char in the label.
+    pub accel: Vec<Option<(usize, char)>>,
+    pub opened_at: Instant,
+}
+
+const REVEAL: Duration = Duration::from_millis(90);
+
+impl Panel {
+    pub fn new(id: PanelId, title: String, items: Vec<Item>, now: Instant) -> Self {
+        let accel = assign_accelerators(&items);
+        let mut p = Panel {
+            id,
+            title,
+            items,
+            width: 0,
+            x: 0.0,
+            y: 0.0,
+            hover: None,
+            accel,
+            opened_at: now,
+        };
+        p.width = p.compute_width();
+        p
     }
 
     pub fn height(&self) -> usize {
-        self.entries.len() + 2
+        self.items.len() + 2
     }
 
-    pub fn contains(&self, col: usize, row: usize) -> bool {
-        (self.col..self.col + self.width).contains(&col)
-            && (self.row..self.row + self.height()).contains(&row)
+    fn compute_width(&self) -> usize {
+        let content = self
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Action {
+                    label,
+                    hint,
+                    swatch,
+                    ..
+                } => {
+                    let right = hint
+                        .chars()
+                        .count()
+                        .max(if swatch.is_some() { 3 } else { 0 });
+                    MARK_W + label.chars().count() + if right > 0 { GAP + right } else { 0 }
+                }
+                Item::Submenu { label, .. } => MARK_W + label.chars().count() + GAP + 1,
+                Item::Slider { .. } => MARK_W + slider_label_w() + 1 + BAR_W + 2 + 1 + VALUE_W,
+                Item::Text(t) => t.chars().count(),
+                Item::Separator => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        let title = if self.title.is_empty() {
+            0
+        } else {
+            self.title.chars().count() + 4
+        };
+        content.max(title) + 4
     }
 
-    /// Selectable entry under a viewport cell.
-    pub fn item_at(&self, col: usize, row: usize) -> Option<usize> {
-        if !self.contains(col, row) || col == self.col || col == self.col + self.width - 1 {
+    pub fn size_px(&self, m: &Metrics) -> (f32, f32) {
+        (
+            self.width as f32 * m.cell_w,
+            self.height() as f32 * m.cell_h,
+        )
+    }
+
+    pub fn contains(&self, x: f32, y: f32, m: &Metrics) -> bool {
+        let (w, h) = self.size_px(m);
+        x >= self.x && x < self.x + w && y >= self.y && y < self.y + h
+    }
+
+    /// Item row under a texture pixel (selectable or not).
+    fn row_at(&self, x: f32, y: f32, m: &Metrics) -> Option<usize> {
+        if !self.contains(x, y, m) {
             return None;
         }
-        let idx = row.checked_sub(self.row + 1)?;
-        self.entries
-            .get(idx)
-            .filter(|e| e.selectable())
-            .map(|_| idx)
+        let col = ((x - self.x) / m.cell_w) as usize;
+        if col == 0 || col + 1 >= self.width {
+            return None;
+        }
+        let row = ((y - self.y) / m.cell_h) as usize;
+        row.checked_sub(1).filter(|&i| i < self.items.len())
     }
 
-    pub fn hover_at(&mut self, col: usize, row: usize) -> bool {
-        let h = self.item_at(col, row);
-        let changed = h != self.hover;
-        self.hover = h;
-        changed
+    pub fn item_at(&self, x: f32, y: f32, m: &Metrics) -> Option<usize> {
+        self.row_at(x, y, m).filter(|&i| self.items[i].selectable())
     }
 
-    /// Move the highlight by `delta`, skipping separators and disabled items.
-    pub fn move_hover(&mut self, delta: i32) {
-        let n = self.entries.len() as i32;
-        if !self.entries.iter().any(Entry::selectable) {
+    /// Column range (start, len) of the slider bar's interior.
+    pub fn slider_bar(&self) -> (usize, usize) {
+        (2 + MARK_W + slider_label_w() + 1 + 1, BAR_W)
+    }
+
+    /// Slider value for a click at texture-x `x`, if it lands on the bar.
+    fn slider_value_at(&self, idx: usize, x: f32, m: &Metrics) -> Option<Action> {
+        let Item::Slider { param, .. } = self.items[idx] else {
+            return None;
+        };
+        let (start, len) = self.slider_bar();
+        let col = (x - self.x) / m.cell_w;
+        // Accept clicks on the brackets too, to reach 0 and 100%.
+        if col < start as f32 - 1.0 || col > (start + len + 1) as f32 {
+            return None;
+        }
+        let frac = ((col - start as f32) / len as f32).clamp(0.0, 1.0);
+        let (_, min, max, _) = param.spec();
+        Some(Action::SetParam(
+            param,
+            param.quantize(min + frac * (max - min)),
+        ))
+    }
+
+    fn step_slider(&self, idx: usize, steps: i32) -> Option<Action> {
+        let Item::Slider { param, value } = self.items[idx] else {
+            return None;
+        };
+        let (_, _, _, step) = param.spec();
+        Some(Action::SetParam(
+            param,
+            param.quantize(value + steps as f32 * step),
+        ))
+    }
+
+    fn move_hover(&mut self, delta: i32) {
+        let n = self.items.len() as i32;
+        if !self.items.iter().any(Item::selectable) {
             return;
         }
         let mut i = match self.hover {
@@ -207,88 +505,512 @@ impl Menu {
         };
         loop {
             i = (i + delta).rem_euclid(n);
-            if self.entries[i as usize].selectable() {
+            if self.items[i as usize].selectable() {
                 self.hover = Some(i as usize);
                 return;
             }
         }
     }
 
-    pub fn action(&self, idx: usize) -> Option<Action> {
-        match self.entries.get(idx)? {
-            Entry::Item {
-                action,
-                enabled: true,
-                ..
-            } => Some(*action),
-            _ => None,
-        }
+    /// 0..=1 progress of the pop-in animation.
+    pub fn reveal(&self, now: Instant) -> f32 {
+        (now.saturating_duration_since(self.opened_at).as_secs_f32() / REVEAL.as_secs_f32())
+            .clamp(0.0, 1.0)
     }
 
-    pub fn hovered_action(&self) -> Option<Action> {
-        self.hover.and_then(|h| self.action(h))
-    }
-
-    /// The menu's text rows, including the frame.
-    pub fn lines(&self) -> Vec<MenuLine> {
-        let inner = self.width - 2;
-        let mut out = Vec::with_capacity(self.height());
-        out.push(MenuLine {
-            text: format!("┌{}┐", "─".repeat(inner)),
-            kind: LineKind::Frame,
+    /// Drawing commands in panel-local menu cells.
+    pub fn draw(&self) -> Vec<DrawCmd> {
+        let w = self.width;
+        let inner = w - 2;
+        let mut out = Vec::new();
+        let title = if self.title.is_empty() {
+            "═".repeat(inner)
+        } else {
+            let t = format!("═ {} ", self.title);
+            let rest = inner.saturating_sub(t.chars().count());
+            format!("{t}{}", "═".repeat(rest))
+        };
+        out.push(DrawCmd::Text {
+            col: 0,
+            row: 0,
+            text: format!("╔{title}╗"),
+            ink: Ink::Frame,
         });
-        for (i, e) in self.entries.iter().enumerate() {
-            match e {
-                Entry::Separator => out.push(MenuLine {
-                    text: format!("├{}┤", "─".repeat(inner)),
-                    kind: LineKind::Frame,
-                }),
-                Entry::Item {
+
+        for (i, item) in self.items.iter().enumerate() {
+            let row = i + 1;
+            if let Item::Separator = item {
+                out.push(DrawCmd::Text {
+                    col: 0,
+                    row,
+                    text: format!("╟{}╢", "─".repeat(inner)),
+                    ink: Ink::Frame,
+                });
+                continue;
+            }
+            out.push(DrawCmd::Text {
+                col: 0,
+                row,
+                text: "║".into(),
+                ink: Ink::Frame,
+            });
+            out.push(DrawCmd::Text {
+                col: w - 1,
+                row,
+                text: "║".into(),
+                ink: Ink::Frame,
+            });
+            let hovered = self.hover == Some(i);
+            if hovered {
+                out.push(DrawCmd::Highlight {
+                    col: 1,
+                    row,
+                    w: inner,
+                });
+            }
+            let ink = match (hovered, item.selectable(), item) {
+                (true, _, _) => Ink::Hover,
+                (false, true, _) | (false, false, Item::Text(_)) => Ink::Normal,
+                _ => Ink::Disabled,
+            };
+            let x0 = 2;
+            let right_edge = w - 2; // one past the last content column
+            match item {
+                Item::Action {
                     label,
                     hint,
-                    checked,
-                    enabled,
-                    action,
+                    mark,
+                    swatch,
+                    ..
                 } => {
-                    let mark = match (checked, action) {
-                        (Some(true), Action::Phosphor(_)) => "• ",
-                        (Some(true), _) => "√ ",
-                        _ => "  ",
+                    let m = match mark {
+                        Mark::Check(true) => "√",
+                        Mark::Radio(true) => "•",
+                        _ => "",
                     };
-                    let body_w = inner - 2; // one space of padding each side
-                    let left = format!("{mark}{label}");
-                    let pad = body_w.saturating_sub(left.chars().count() + hint.chars().count());
-                    let text = format!("│ {left}{}{hint} │", " ".repeat(pad));
-                    let kind = if !enabled {
-                        LineKind::Disabled
-                    } else if self.hover == Some(i) {
-                        LineKind::Hover
-                    } else {
-                        LineKind::Item
-                    };
-                    out.push(MenuLine { text, kind });
+                    if !m.is_empty() {
+                        out.push(DrawCmd::Text {
+                            col: x0,
+                            row,
+                            text: m.into(),
+                            ink,
+                        });
+                    }
+                    out.push(DrawCmd::Text {
+                        col: x0 + MARK_W,
+                        row,
+                        text: label.clone(),
+                        ink,
+                    });
+                    if !hint.is_empty() {
+                        let col = right_edge - hint.chars().count();
+                        out.push(DrawCmd::Text {
+                            col,
+                            row,
+                            text: (*hint).into(),
+                            ink,
+                        });
+                    }
+                    if let Some(s) = swatch {
+                        out.push(DrawCmd::Swatch {
+                            col: right_edge - 3,
+                            row,
+                            w: 3,
+                            swatch: *s,
+                        });
+                    }
                 }
+                Item::Submenu { label, .. } => {
+                    out.push(DrawCmd::Text {
+                        col: x0 + MARK_W,
+                        row,
+                        text: (*label).into(),
+                        ink,
+                    });
+                    out.push(DrawCmd::Text {
+                        col: right_edge - 1,
+                        row,
+                        text: "►".into(),
+                        ink,
+                    });
+                }
+                Item::Slider { param, value } => {
+                    out.push(DrawCmd::Text {
+                        col: x0 + MARK_W,
+                        row,
+                        text: param.spec().0.into(),
+                        ink,
+                    });
+                    let (start, len) = self.slider_bar();
+                    let (_, min, max, _) = param.spec();
+                    let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
+                    out.push(DrawCmd::Bar {
+                        col: start,
+                        row,
+                        w: len,
+                        frac,
+                        ink,
+                    });
+                    let v = format_value(*param, *value);
+                    let col = right_edge - v.chars().count();
+                    out.push(DrawCmd::Text {
+                        col,
+                        row,
+                        text: v,
+                        ink,
+                    });
+                }
+                Item::Text(t) => out.push(DrawCmd::Text {
+                    col: x0,
+                    row,
+                    text: t.clone(),
+                    ink,
+                }),
+                Item::Separator => {}
+            }
+            if let Some((ci, _)) = self.accel[i] {
+                out.push(DrawCmd::Underline {
+                    col: x0 + MARK_W + ci,
+                    row,
+                    ink,
+                });
             }
         }
-        out.push(MenuLine {
-            text: format!("└{}┘", "─".repeat(inner)),
-            kind: LineKind::Frame,
+        let h = self.height();
+        out.push(DrawCmd::Text {
+            col: 0,
+            row: h - 1,
+            text: format!("╚{}╝", "═".repeat(inner)),
+            ink: Ink::Frame,
         });
         out
     }
 }
 
+/// Pick a unique letter per item, preferring word starts.
+fn assign_accelerators(items: &[Item]) -> Vec<Option<(usize, char)>> {
+    let mut used: Vec<char> = Vec::new();
+    items
+        .iter()
+        .map(|it| {
+            let label = it.label()?;
+            let chars: Vec<char> = label.chars().collect();
+            let candidates = (0..chars.len())
+                .filter(|&i| i == 0 || chars[i - 1] == ' ')
+                .chain(0..chars.len());
+            for i in candidates {
+                let c = chars[i].to_ascii_lowercase();
+                if c.is_ascii_alphanumeric() && !used.contains(&c) {
+                    used.push(c);
+                    return Some((i, c));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LineKind {
+pub enum Ink {
     Frame,
-    Item,
+    Normal,
     Hover,
     Disabled,
 }
 
-pub struct MenuLine {
-    pub text: String,
-    pub kind: LineKind,
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawCmd {
+    Text {
+        col: usize,
+        row: usize,
+        text: String,
+        ink: Ink,
+    },
+    Highlight {
+        col: usize,
+        row: usize,
+        w: usize,
+    },
+    Underline {
+        col: usize,
+        row: usize,
+        ink: Ink,
+    },
+    Swatch {
+        col: usize,
+        row: usize,
+        w: usize,
+        swatch: Swatch,
+    },
+    /// Slider bar: a thin track with the filled fraction drawn solid.
+    Bar {
+        col: usize,
+        row: usize,
+        w: usize,
+        frac: f32,
+        ink: Ink,
+    },
+}
+
+// ---------------------------------------------------------------- the stack
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Char(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Click {
+    Action(Action),
+    /// Inside the menu but nothing to do (frame, disabled item, ...).
+    Consumed,
+    Outside,
+}
+
+/// The open menu: the root panel plus the chain of open submenus.
+pub struct Menu {
+    pub panels: Vec<Panel>,
+    ctx: MenuContext,
+}
+
+impl Menu {
+    pub fn open(ctx: MenuContext, at: (f32, f32), m: &Metrics, now: Instant) -> Self {
+        let (title, items) = build(PanelId::Root, &ctx);
+        let mut root = Panel::new(PanelId::Root, title, items, now);
+        place(&mut root, at.0, at.1, m);
+        Menu {
+            panels: vec![root],
+            ctx,
+        }
+    }
+
+    /// A lone About box centered in the bounds.
+    pub fn about(ctx: MenuContext, m: &Metrics, now: Instant) -> Self {
+        let (title, items) = build(PanelId::About, &ctx);
+        let mut p = Panel::new(PanelId::About, title, items, now);
+        let (w, h) = p.size_px(m);
+        let [x0, y0, x1, y1] = m.bounds;
+        place(&mut p, (x0 + x1 - w) / 2.0, (y0 + y1 - h) / 2.0, m);
+        p.move_hover(1);
+        Menu {
+            panels: vec![p],
+            ctx,
+        }
+    }
+
+    pub fn top(&self) -> &Panel {
+        self.panels.last().expect("menu has a root panel")
+    }
+
+    fn top_mut(&mut self) -> &mut Panel {
+        self.panels.last_mut().expect("menu has a root panel")
+    }
+
+    /// Re-read live state (after an action) without moving anything.
+    pub fn refresh(&mut self, ctx: MenuContext, m: &Metrics) {
+        for p in &mut self.panels {
+            let (title, items) = build(p.id, &ctx);
+            p.title = title;
+            p.items = items;
+            p.accel = assign_accelerators(&p.items);
+            p.width = p.compute_width();
+            let (x, y) = (p.x, p.y);
+            place(p, x, y, m);
+        }
+        self.ctx = ctx;
+    }
+
+    pub fn animating(&self, now: Instant) -> bool {
+        self.panels.iter().any(|p| p.reveal(now) < 1.0)
+    }
+
+    fn open_child(
+        &mut self,
+        parent: usize,
+        item: usize,
+        m: &Metrics,
+        now: Instant,
+        hover_first: bool,
+    ) {
+        let Item::Submenu { id, .. } = self.panels[parent].items[item] else {
+            return;
+        };
+        self.panels.truncate(parent + 1);
+        let (title, items) = build(id, &self.ctx);
+        let mut child = Panel::new(id, title, items, now);
+        let p = &self.panels[parent];
+        let (pw, _) = p.size_px(m);
+        let (cw, _) = child.size_px(m);
+        let mut x = p.x + pw - m.cell_w;
+        if x + cw > m.bounds[2] {
+            x = p.x - cw + m.cell_w;
+        }
+        let y = p.y + item as f32 * m.cell_h;
+        place(&mut child, x, y, m);
+        if hover_first {
+            child.move_hover(1);
+        }
+        self.panels.push(child);
+    }
+
+    fn panel_at(&self, x: f32, y: f32, m: &Metrics) -> Option<usize> {
+        (0..self.panels.len())
+            .rev()
+            .find(|&i| self.panels[i].contains(x, y, m))
+    }
+
+    /// Mouse moved: update highlight, open/close submenus. Returns true if
+    /// anything visible changed.
+    pub fn hover(&mut self, x: f32, y: f32, m: &Metrics, now: Instant) -> bool {
+        let Some(k) = self.panel_at(x, y, m) else {
+            return false;
+        };
+        let item = self.panels[k].item_at(x, y, m);
+        let mut changed = self.panels[k].hover != item;
+        self.panels[k].hover = item;
+        let child_open_for = self.panels.get(k + 1).map(|c| c.id);
+        match item.map(|i| self.panels[k].items[i].clone()) {
+            // Still on the item that owns the open child: keep it.
+            Some(Item::Submenu { id, .. }) if Some(id) == child_open_for => {}
+            Some(Item::Submenu { .. }) => {
+                self.open_child(k, item.unwrap(), m, now, false);
+                changed = true;
+            }
+            // Anywhere else in a parent panel closes deeper panels.
+            _ if self.panels.len() > k + 1 => {
+                self.panels.truncate(k + 1);
+                changed = true;
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    pub fn click(&mut self, x: f32, y: f32, m: &Metrics, now: Instant) -> Click {
+        let Some(k) = self.panel_at(x, y, m) else {
+            return Click::Outside;
+        };
+        let Some(i) = self.panels[k].item_at(x, y, m) else {
+            return Click::Consumed;
+        };
+        self.panels[k].hover = Some(i);
+        match &self.panels[k].items[i] {
+            Item::Action { action, .. } => Click::Action(*action),
+            Item::Submenu { id, .. } => {
+                if self.panels.get(k + 1).map(|c| c.id) != Some(*id) {
+                    self.open_child(k, i, m, now, false);
+                }
+                Click::Consumed
+            }
+            Item::Slider { .. } => {
+                self.panels.truncate(k + 1);
+                self.panels[k]
+                    .slider_value_at(i, x, m)
+                    .map_or(Click::Consumed, Click::Action)
+            }
+            _ => Click::Consumed,
+        }
+    }
+
+    /// Dragging with the button held: only sliders respond.
+    pub fn drag(&mut self, x: f32, y: f32, m: &Metrics) -> Option<Action> {
+        let k = self.panel_at(x, y, m)?;
+        let i = self.panels[k].item_at(x, y, m)?;
+        if !matches!(self.panels[k].items[i], Item::Slider { .. }) {
+            return None;
+        }
+        self.panels[k].hover = Some(i);
+        self.panels[k].slider_value_at(i, x, m)
+    }
+
+    /// Wheel over a slider nudges it.
+    pub fn wheel(&mut self, x: f32, y: f32, steps: i32, m: &Metrics) -> Option<Action> {
+        let k = self.panel_at(x, y, m)?;
+        let i = self.panels[k].item_at(x, y, m)?;
+        self.panels[k].hover = Some(i);
+        self.panels[k].step_slider(i, steps)
+    }
+
+    pub fn key(&mut self, key: Key, m: &Metrics, now: Instant) -> Option<Action> {
+        let depth = self.panels.len() - 1;
+        let hovered = self.top().hover;
+        let item = hovered.map(|i| self.top().items[i].clone());
+        match key {
+            Key::Up => self.top_mut().move_hover(-1),
+            Key::Down => self.top_mut().move_hover(1),
+            Key::Right => match item {
+                Some(Item::Submenu { .. }) => self.open_child(depth, hovered?, m, now, true),
+                Some(Item::Slider { .. }) => return self.top().step_slider(hovered?, 1),
+                _ => {}
+            },
+            Key::Left => match item {
+                Some(Item::Slider { .. }) => return self.top().step_slider(hovered?, -1),
+                _ if depth > 0 => {
+                    self.panels.pop();
+                }
+                _ => {}
+            },
+            Key::Enter => match item {
+                Some(Item::Submenu { .. }) => self.open_child(depth, hovered?, m, now, true),
+                Some(Item::Action {
+                    action,
+                    enabled: true,
+                    ..
+                }) => return Some(action),
+                _ => {}
+            },
+            Key::Escape => {
+                if depth == 0 {
+                    return Some(Action::CloseMenu);
+                }
+                self.panels.pop();
+            }
+            Key::Char(c) => {
+                let c = c.to_ascii_lowercase();
+                let top = self.top();
+                let idx = (0..top.items.len()).find(|&i| {
+                    top.items[i].selectable() && top.accel[i].is_some_and(|(_, a)| a == c)
+                });
+                if let Some(i) = idx {
+                    self.top_mut().hover = Some(i);
+                    return self.key(Key::Enter, m, now);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Position a panel at (x, y), shifted to stay inside the bounds.
+fn place(p: &mut Panel, x: f32, y: f32, m: &Metrics) {
+    let (w, h) = p.size_px(m);
+    let [x0, y0, x1, y1] = m.bounds;
+    p.x = x.min(x1 - w).max(x0).round();
+    p.y = y.min(y1 - h).max(y0).round();
+}
+
+/// Brief notice in the top-right corner.
+pub struct Toast {
+    pub panel: Panel,
+    pub until: Instant,
+}
+
+impl Toast {
+    pub fn new(text: String, m: &Metrics, now: Instant) -> Self {
+        let mut panel = Panel::new(PanelId::Toast, String::new(), vec![Item::Text(text)], now);
+        let (w, _) = panel.size_px(m);
+        place(&mut panel, m.bounds[2] - w, m.bounds[1], m);
+        Toast {
+            panel,
+            until: now + Duration::from_millis(2500),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -299,59 +1021,268 @@ mod tests {
         MenuContext {
             has_selection: false,
             can_paste: true,
-            phosphor: Phosphor::Amber,
-            effects: true,
             fullscreen: false,
+            crt: CrtConfig {
+                phosphor: Phosphor::Amber,
+                ..CrtConfig::default()
+            },
+        }
+    }
+
+    const M: Metrics = Metrics {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        bounds: [0.0, 0.0, 1600.0, 900.0],
+    };
+
+    /// Texture-px point inside item `i` of panel `p`.
+    fn at(p: &Panel, i: usize) -> (f32, f32) {
+        (p.x + 4.0 * M.cell_w, p.y + (i as f32 + 1.5) * M.cell_h)
+    }
+
+    fn row_text(p: &Panel, row: usize) -> String {
+        let mut line = vec![' '; p.width];
+        for cmd in p.draw() {
+            if let DrawCmd::Text {
+                col, row: r, text, ..
+            } = cmd
+                && r == row
+            {
+                for (k, ch) in text.chars().enumerate() {
+                    line[col + k] = ch;
+                }
+            }
+        }
+        line.into_iter().collect()
+    }
+
+    const PANELS: [PanelId; 6] = [
+        PanelId::Root,
+        PanelId::Phosphor,
+        PanelId::Effects,
+        PanelId::Presets,
+        PanelId::View,
+        PanelId::About,
+    ];
+
+    #[test]
+    fn every_panel_draws_within_its_width() {
+        let now = Instant::now();
+        for id in PANELS {
+            let (title, items) = build(id, &ctx());
+            let p = Panel::new(id, title, items, now);
+            for cmd in p.draw() {
+                match cmd {
+                    DrawCmd::Text { col, text, .. } => {
+                        assert!(
+                            col + text.chars().count() <= p.width,
+                            "{id:?}: {text:?} overflows"
+                        );
+                    }
+                    DrawCmd::Swatch { col, w, .. } | DrawCmd::Bar { col, w, .. } => {
+                        assert!(col + w < p.width)
+                    }
+                    _ => {}
+                }
+            }
+            assert!(row_text(&p, 0).starts_with('╔'));
         }
     }
 
     #[test]
-    fn lines_have_uniform_width() {
-        let m = Menu::open(entries(&ctx()), 0, 0, 200, 100);
-        let lines = m.lines();
-        assert_eq!(lines.len(), m.height());
-        for l in &lines {
-            assert_eq!(l.text.chars().count(), m.width, "{:?}", l.text);
+    fn accelerators_unique_per_panel() {
+        for id in PANELS {
+            let (_, items) = build(id, &ctx());
+            let acc: Vec<char> = assign_accelerators(&items)
+                .into_iter()
+                .flatten()
+                .map(|(_, c)| c)
+                .collect();
+            let mut dedup = acc.clone();
+            dedup.sort();
+            dedup.dedup();
+            assert_eq!(acc.len(), dedup.len(), "{id:?}");
         }
-        assert!(lines.iter().any(|l| l.text.contains("• Amber phosphor")));
-        assert!(lines.iter().any(|l| l.text.contains("√ CRT effects")));
     }
 
     #[test]
-    fn clamps_inside_grid() {
-        let m = Menu::open(entries(&ctx()), 95, 25, 100, 30);
-        assert!(m.col + m.width <= 100);
-        assert!(m.row + m.height() <= 30);
+    fn hover_opens_and_closes_submenus() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (100.0, 100.0), &M, now);
+        let root = &menu.panels[0];
+        let effects = root
+            .items
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    Item::Submenu {
+                        id: PanelId::Effects,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let (x, y) = at(root, effects);
+        assert!(menu.hover(x, y, &M, now));
+        assert_eq!(menu.panels.len(), 2);
+        assert_eq!(menu.panels[1].id, PanelId::Effects);
+        assert!(menu.panels[1].x > menu.panels[0].x);
+        // Moving to a plain item closes it again.
+        let (x, y) = at(&menu.panels[0], 2);
+        menu.hover(x, y, &M, now);
+        assert_eq!(menu.panels.len(), 1);
     }
 
     #[test]
-    fn disabled_and_separators_are_not_selectable() {
-        let m = Menu::open(entries(&ctx()), 0, 0, 200, 100);
-        // Row 1 is "Copy" (disabled: no selection), row 2 is "Paste".
-        assert_eq!(m.item_at(3, 1), None);
-        assert_eq!(m.item_at(3, 2), Some(1));
-        assert_eq!(m.action(1), Some(Action::Paste));
-        // Frame and separator rows.
-        assert_eq!(m.item_at(3, 0), None);
-        assert_eq!(m.item_at(3, 5), None);
-        // Border columns.
-        assert_eq!(m.item_at(0, 2), None);
-        assert_eq!(m.item_at(m.width - 1, 2), None);
-        assert!(!m.contains(m.width, 2));
+    fn submenu_flips_left_near_the_edge() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (1590.0, 100.0), &M, now);
+        menu.key(Key::Char('e'), &M, now);
+        assert_eq!(menu.panels.len(), 2);
+        assert!(menu.panels[1].x < menu.panels[0].x);
+        let (w, _) = menu.panels[1].size_px(&M);
+        assert!(menu.panels[1].x + w <= M.bounds[2]);
     }
 
     #[test]
-    fn keyboard_navigation_skips_and_wraps() {
-        let mut m = Menu::open(entries(&ctx()), 0, 0, 200, 100);
-        m.move_hover(1);
-        assert_eq!(m.hovered_action(), Some(Action::Paste)); // Copy is disabled
-        m.move_hover(-1);
-        assert_eq!(m.hovered_action(), Some(Action::Quit)); // wraps
-        m.move_hover(1);
-        assert_eq!(m.hovered_action(), Some(Action::Paste));
-        m.move_hover(1);
-        m.move_hover(1);
-        m.move_hover(1); // skips separator
-        assert_eq!(m.hovered_action(), Some(Action::Phosphor(Phosphor::Green)));
+    fn keyboard_navigation() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        // Copy is disabled, so Down lands on Paste.
+        menu.key(Key::Down, &M, now);
+        assert_eq!(menu.key(Key::Enter, &M, now), Some(Action::Paste));
+        // Phosphor's accelerator opens it with the first item highlighted.
+        let phos = menu.panels[0]
+            .items
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    Item::Submenu {
+                        id: PanelId::Phosphor,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let (_, c) = menu.panels[0].accel[phos].unwrap();
+        menu.key(Key::Char(c), &M, now);
+        assert_eq!(menu.panels.len(), 2);
+        assert_eq!(menu.panels[1].hover, Some(0));
+        assert_eq!(
+            menu.key(Key::Enter, &M, now),
+            Some(Action::Phosphor(Phosphor::Green))
+        );
+        menu.key(Key::Left, &M, now);
+        assert_eq!(menu.panels.len(), 1);
+        assert_eq!(menu.key(Key::Escape, &M, now), Some(Action::CloseMenu));
+    }
+
+    #[test]
+    fn sliders_step_click_and_wheel() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        menu.key(Key::Char('e'), &M, now);
+        assert_eq!(menu.top().id, PanelId::Effects);
+        // First slider (Curvature) is highlighted on open.
+        let d = CrtConfig::default();
+        let (_, _, _, step) = Param::Curvature.spec();
+        assert_eq!(
+            menu.key(Key::Right, &M, now),
+            Some(Action::SetParam(
+                Param::Curvature,
+                Param::Curvature.quantize(d.curvature + step)
+            ))
+        );
+        // Clicking past the right end of the Scanlines bar gives the maximum.
+        let eff = menu.top();
+        let (start, len) = eff.slider_bar();
+        let x = eff.x + (start + len) as f32 * M.cell_w + 2.0;
+        let y = eff.y + 2.5 * M.cell_h; // item 1 = Scanlines
+        match menu.click(x, y, &M, now) {
+            Click::Action(Action::SetParam(Param::Scanlines, v)) => assert!((v - 1.0).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+        let (wx, wy) = (menu.top().x + 4.0 * M.cell_w, menu.top().y + 2.5 * M.cell_h);
+        assert!(matches!(
+            menu.wheel(wx, wy, -1, &M),
+            Some(Action::SetParam(Param::Scanlines, _))
+        ));
+    }
+
+    #[test]
+    fn drag_only_moves_sliders() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        menu.key(Key::Char('e'), &M, now);
+        let eff = menu.top();
+        let (start, _) = eff.slider_bar();
+        let y = eff.y + 2.5 * M.cell_h;
+        let x = eff.x + start as f32 * M.cell_w; // left end of the bar
+        assert_eq!(
+            menu.drag(x, y, &M),
+            Some(Action::SetParam(Param::Scanlines, 0.0))
+        );
+        // Over a toggle row nothing happens.
+        let rows = menu.top().items.len();
+        let y = menu.top().y + (rows as f32 - 0.5) * M.cell_h;
+        assert_eq!(menu.drag(x, y, &M), None);
+    }
+
+    #[test]
+    fn slider_row_shows_bar_and_value() {
+        let (title, items) = build(PanelId::Effects, &ctx());
+        let p = Panel::new(PanelId::Effects, title, items, Instant::now());
+        let row = row_text(&p, 2); // Scanlines at 45%
+        assert!(row.contains("Scanlines"), "{row}");
+        assert!(
+            row.trim_end_matches('║').trim_end().ends_with("45%"),
+            "{row}"
+        );
+        let bar = p.draw().into_iter().find_map(|c| match c {
+            DrawCmd::Bar { row: 2, frac, .. } => Some(frac),
+            _ => None,
+        });
+        assert!(bar.is_some_and(|f| (f - 0.45).abs() < 1e-4), "{bar:?}");
+    }
+
+    #[test]
+    fn click_outside_and_on_frame() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (200.0, 200.0), &M, now);
+        assert_eq!(menu.click(5.0, 5.0, &M, now), Click::Outside);
+        let (x, y) = (menu.panels[0].x + 1.0, menu.panels[0].y + 1.0);
+        assert_eq!(menu.click(x, y, &M, now), Click::Consumed);
+    }
+
+    #[test]
+    fn refresh_updates_values() {
+        let now = Instant::now();
+        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        menu.key(Key::Char('e'), &M, now);
+        let mut c = ctx();
+        c.crt.scanlines = 1.0;
+        menu.refresh(c, &M);
+        assert!(matches!(menu.top().items[1], Item::Slider { value, .. } if value == 1.0));
+        assert_eq!(menu.panels.len(), 2);
+    }
+
+    #[test]
+    fn about_and_toast_fit_in_bounds() {
+        let now = Instant::now();
+        let about = Menu::about(ctx(), &M, now);
+        assert_eq!(about.top().id, PanelId::About);
+        let hovered = about.top().hover.map(|i| &about.top().items[i]);
+        assert!(matches!(
+            hovered,
+            Some(Item::Action {
+                action: Action::CloseMenu,
+                ..
+            })
+        ));
+        let t = Toast::new("Settings saved".into(), &M, now);
+        let (w, _) = t.panel.size_px(&M);
+        assert!(t.panel.x + w <= M.bounds[2] && t.panel.y >= M.bounds[1]);
     }
 }

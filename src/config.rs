@@ -138,6 +138,25 @@ impl Phosphor {
     pub fn is_mono(self) -> bool {
         self != Phosphor::Color
     }
+
+    /// Config-file / CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Phosphor::Green => "green",
+            Phosphor::Amber => "amber",
+            Phosphor::White => "white",
+            Phosphor::Color => "color",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Phosphor::Green => "Green",
+            Phosphor::Amber => "Amber",
+            Phosphor::White => "White",
+            Phosphor::Color => "Color",
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -195,6 +214,290 @@ impl Default for CrtConfig {
             brightness: 1.2,
         }
     }
+}
+
+/// A CRT parameter that can be tuned live from the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Param {
+    Curvature,
+    Scanlines,
+    Mask,
+    Glow,
+    Afterglow,
+    Fringe,
+    Vignette,
+    Flicker,
+    Noise,
+    HumBar,
+    Glass,
+    Brightness,
+}
+
+impl Param {
+    pub const ALL: [Param; 12] = [
+        Param::Curvature,
+        Param::Scanlines,
+        Param::Mask,
+        Param::Glow,
+        Param::Afterglow,
+        Param::Fringe,
+        Param::Vignette,
+        Param::Flicker,
+        Param::Noise,
+        Param::HumBar,
+        Param::Glass,
+        Param::Brightness,
+    ];
+
+    /// (label, min, max, step)
+    pub fn spec(self) -> (&'static str, f32, f32, f32) {
+        match self {
+            Param::Curvature => ("Curvature", 0.0, 0.15, 0.005),
+            Param::Scanlines => ("Scanlines", 0.0, 1.0, 0.05),
+            Param::Mask => ("Mask", 0.0, 0.6, 0.05),
+            Param::Glow => ("Glow", 0.0, 1.5, 0.05),
+            Param::Afterglow => ("Afterglow", 0.0, 0.3, 0.01),
+            Param::Fringe => ("Color fringe", 0.0, 4.0, 0.2),
+            Param::Vignette => ("Vignette", 0.0, 1.0, 0.05),
+            Param::Flicker => ("Flicker", 0.0, 0.1, 0.005),
+            Param::Noise => ("Noise", 0.0, 0.15, 0.005),
+            Param::HumBar => ("Hum bar", 0.0, 0.2, 0.01),
+            Param::Glass => ("Glass", 0.0, 0.2, 0.01),
+            Param::Brightness => ("Brightness", 0.6, 1.8, 0.05),
+        }
+    }
+
+    pub fn get(self, c: &CrtConfig) -> f32 {
+        match self {
+            Param::Curvature => c.curvature,
+            Param::Scanlines => c.scanlines,
+            Param::Mask => c.mask,
+            Param::Glow => c.bloom,
+            Param::Afterglow => c.persistence,
+            Param::Fringe => c.chromatic,
+            Param::Vignette => c.vignette,
+            Param::Flicker => c.flicker,
+            Param::Noise => c.noise,
+            Param::HumBar => c.hum_bar,
+            Param::Glass => c.glass,
+            Param::Brightness => c.brightness,
+        }
+    }
+
+    fn slot(self, c: &mut CrtConfig) -> &mut f32 {
+        match self {
+            Param::Curvature => &mut c.curvature,
+            Param::Scanlines => &mut c.scanlines,
+            Param::Mask => &mut c.mask,
+            Param::Glow => &mut c.bloom,
+            Param::Afterglow => &mut c.persistence,
+            Param::Fringe => &mut c.chromatic,
+            Param::Vignette => &mut c.vignette,
+            Param::Flicker => &mut c.flicker,
+            Param::Noise => &mut c.noise,
+            Param::HumBar => &mut c.hum_bar,
+            Param::Glass => &mut c.glass,
+            Param::Brightness => &mut c.brightness,
+        }
+    }
+
+    /// Clamp to the range and snap to the step.
+    pub fn quantize(self, v: f32) -> f32 {
+        let (_, min, max, step) = self.spec();
+        let snapped = min + ((v - min) / step).round() * step;
+        // Trim float noise (0.35000002 → 0.35) so saved configs stay tidy.
+        ((snapped.clamp(min, max)) * 10_000.0).round() / 10_000.0
+    }
+
+    pub fn set(self, c: &mut CrtConfig, v: f32) {
+        *self.slot(c) = self.quantize(v);
+    }
+}
+
+/// One-click looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    GreenMono,
+    AmberTerminal,
+    PaperWhite,
+    ColorTv,
+    Crisp,
+    HeavyRetro,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 6] = [
+        Preset::GreenMono,
+        Preset::AmberTerminal,
+        Preset::PaperWhite,
+        Preset::ColorTv,
+        Preset::Crisp,
+        Preset::HeavyRetro,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::GreenMono => "Green monochrome",
+            Preset::AmberTerminal => "Amber terminal",
+            Preset::PaperWhite => "Paper white",
+            Preset::ColorTv => "Color TV",
+            Preset::Crisp => "Crisp",
+            Preset::HeavyRetro => "Heavy retro",
+        }
+    }
+
+    /// The preset's look, keeping the user's non-visual switches.
+    pub fn apply(self, base: &CrtConfig) -> CrtConfig {
+        let d = CrtConfig::default();
+        let mut c = CrtConfig {
+            enabled: true,
+            animate: base.animate,
+            power_on: base.power_on,
+            scanline_period: base.scanline_period,
+            bloom_spread: base.bloom_spread,
+            tube_curvature: base.tube_curvature,
+            ..d
+        };
+        match self {
+            Preset::GreenMono => {}
+            Preset::AmberTerminal => {
+                c.phosphor = Phosphor::Amber;
+                c.persistence = 0.10;
+                c.bloom = 0.65;
+            }
+            Preset::PaperWhite => {
+                c.phosphor = Phosphor::White;
+                c.scanlines = 0.30;
+                c.bloom = 0.40;
+                c.persistence = 0.04;
+                c.mask = 0.10;
+            }
+            Preset::ColorTv => {
+                c.phosphor = Phosphor::Color;
+                c.curvature = 0.06;
+                c.mask = 0.35;
+                c.chromatic = 1.8;
+                c.bloom = 0.45;
+                c.vignette = 0.45;
+            }
+            Preset::Crisp => {
+                c.curvature = 0.0;
+                c.scanlines = 0.15;
+                c.mask = 0.0;
+                c.bloom = 0.25;
+                c.persistence = 0.0;
+                c.chromatic = 0.0;
+                c.vignette = 0.15;
+                c.flicker = 0.0;
+                c.noise = 0.0;
+                c.hum_bar = 0.0;
+                c.glass = 0.0;
+                c.brightness = 1.1;
+            }
+            Preset::HeavyRetro => {
+                c.curvature = 0.09;
+                c.scanlines = 0.7;
+                c.mask = 0.35;
+                c.bloom = 0.9;
+                c.persistence = 0.15;
+                c.chromatic = 2.4;
+                c.vignette = 0.6;
+                c.flicker = 0.05;
+                c.noise = 0.07;
+                c.hum_bar = 0.10;
+                c.glass = 0.08;
+            }
+        }
+        c.phosphor = if self == Preset::Crisp {
+            base.phosphor
+        } else {
+            c.phosphor
+        };
+        c
+    }
+
+    /// Whether `c` currently looks exactly like this preset.
+    pub fn matches(self, c: &CrtConfig) -> bool {
+        let p = self.apply(c);
+        p.phosphor == c.phosphor
+            && c.enabled
+            && Param::ALL
+                .iter()
+                .all(|k| (k.get(&p) - k.get(c)).abs() < 1e-4)
+    }
+}
+
+/// Rewrite config text with the current look, keeping comments and every
+/// other setting the user wrote.
+pub fn update_config_text(existing: &str, crt: &CrtConfig, font_size: f32) -> Result<String> {
+    use toml_edit::{DocumentMut, Item, Table, Value};
+    let mut doc: DocumentMut = existing.parse().context("config is not valid TOML")?;
+
+    /// Set `table.key`, leaving lines whose value is unchanged untouched and
+    /// keeping any comment on lines that do change.
+    fn put(table: &mut Item, key: &str, new: Value) {
+        let same = |old: &Value| match (old, &new) {
+            (Value::Float(a), Value::Float(b)) => (a.value() - b.value()).abs() < 1e-6,
+            (Value::Integer(a), Value::Float(b)) => (*a.value() as f64 - b.value()).abs() < 1e-6,
+            (Value::Boolean(a), Value::Boolean(b)) => a.value() == b.value(),
+            (Value::String(a), Value::String(b)) => a.value() == b.value(),
+            _ => false,
+        };
+        match table.get_mut(key).and_then(|i| i.as_value_mut()) {
+            Some(old) if same(old) => {}
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = new;
+                *old.decor_mut() = decor;
+            }
+            None => table[key] = Item::Value(new),
+        }
+    }
+    let num = |v: f32| Value::from(((v as f64) * 10_000.0).round() / 10_000.0);
+
+    for name in ["font", "crt"] {
+        if !doc.contains_table(name) {
+            doc[name] = Item::Table(Table::new());
+        }
+    }
+    put(&mut doc["font"], "size", num(font_size));
+
+    let t = &mut doc["crt"];
+    put(t, "phosphor", Value::from(crt.phosphor.name()));
+    put(t, "enabled", Value::from(crt.enabled));
+    put(t, "animate", Value::from(crt.animate));
+    put(t, "power_on", Value::from(crt.power_on));
+    for (key, v) in [
+        ("curvature", crt.curvature),
+        ("scanlines", crt.scanlines),
+        ("mask", crt.mask),
+        ("bloom", crt.bloom),
+        ("persistence", crt.persistence),
+        ("chromatic", crt.chromatic),
+        ("vignette", crt.vignette),
+        ("flicker", crt.flicker),
+        ("noise", crt.noise),
+        ("hum_bar", crt.hum_bar),
+        ("glass", crt.glass),
+        ("brightness", crt.brightness),
+    ] {
+        put(t, key, num(v));
+    }
+    Ok(doc.to_string())
+}
+
+/// Save the current look to `path`, creating it if needed.
+pub fn save(path: &Path, crt: &CrtConfig, font_size: f32) -> Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let text = update_config_text(&existing, crt, font_size)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
 }
 
 impl Config {
@@ -255,6 +558,63 @@ mod tests {
     #[test]
     fn bad_phosphor_is_error() {
         assert!(Config::parse("[crt]\nphosphor = \"purple\"\n").is_err());
+    }
+
+    #[test]
+    fn param_quantize_clamps_and_snaps() {
+        assert_eq!(Param::Scanlines.quantize(0.4312), 0.45);
+        assert_eq!(Param::Scanlines.quantize(5.0), 1.0);
+        assert_eq!(Param::Brightness.quantize(0.0), 0.6);
+        let mut c = CrtConfig::default();
+        Param::Glow.set(&mut c, 0.73);
+        assert_eq!(c.bloom, 0.75);
+    }
+
+    #[test]
+    fn presets_apply_and_match() {
+        let base = CrtConfig {
+            animate: false,
+            ..CrtConfig::default()
+        };
+        for p in Preset::ALL {
+            let c = p.apply(&base);
+            assert!(p.matches(&c), "{p:?}");
+            assert!(!c.animate, "preset must keep the animate switch");
+        }
+        assert!(Preset::GreenMono.matches(&CrtConfig::default()));
+        assert_eq!(Preset::AmberTerminal.apply(&base).phosphor, Phosphor::Amber);
+        // Every preset value is reachable by the sliders.
+        for p in Preset::ALL {
+            let c = p.apply(&base);
+            for k in Param::ALL {
+                assert_eq!(k.quantize(k.get(&c)), k.get(&c), "{p:?} {k:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn save_keeps_comments_and_other_keys() {
+        let before = "# my config\nscrollback = 500\n\n[shell]\nprogram = \"/bin/zsh\"\n\n[crt]\nscanlines = 0.9   # I like lines\nphosphor = \"green\"\n";
+        let crt = CrtConfig {
+            scanlines: 0.3,
+            phosphor: Phosphor::Amber,
+            ..CrtConfig::default()
+        };
+        let after = update_config_text(before, &crt, 24.0).unwrap();
+        assert!(after.contains("# my config"));
+        assert!(after.contains("# I like lines"));
+        assert!(after.contains("program = \"/bin/zsh\""));
+        let parsed = Config::parse(&after).unwrap();
+        assert_eq!(parsed.scrollback.0, 500);
+        assert_eq!(parsed.crt.scanlines, 0.3);
+        assert_eq!(parsed.crt.phosphor, Phosphor::Amber);
+        assert_eq!(parsed.font.size, 24.0);
+        // An unchanged integer value is left exactly as written.
+        let kept = update_config_text("[font]\nsize = 22 # keep me\n", &crt, 22.0).unwrap();
+        assert!(kept.contains("size = 22 # keep me"), "{kept}");
+        // Saving into an empty file works too.
+        let fresh = Config::parse(&update_config_text("", &crt, 32.0).unwrap()).unwrap();
+        assert_eq!(fresh.crt.bloom, crt.bloom);
     }
 
     #[test]

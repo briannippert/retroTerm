@@ -9,7 +9,9 @@ use bytemuck::{Pod, Zeroable};
 
 use super::atlas::{ATLAS_SIZE, FontRaster, Style};
 use super::{Layout, SCENE_FORMAT};
-use crate::menu::{LineKind, Menu};
+use std::time::Instant;
+
+use crate::menu::{DrawCmd, Ink, Metrics, Panel, Swatch};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -252,8 +254,17 @@ pub fn build<T: EventListener>(
     out
 }
 
-/// Draw the context menu on top of the terminal (Turbo Vision colors).
-pub fn draw_menu(menu: &Menu, raster: &mut FontRaster, layout: &Layout, out: &mut FrameCells) {
+/// Draw menu panels (and toasts) on top of the terminal, Turbo Vision
+/// style. Returns the color-swatch rectangles in texture pixels, which the
+/// CRT pass leaves untinted so they show their true color.
+pub fn draw_overlay(
+    panels: &[&Panel],
+    raster: &mut FontRaster,
+    menu_px: f32,
+    m: &Metrics,
+    now: Instant,
+    out: &mut FrameCells,
+) -> Vec<[f32; 4]> {
     const BG: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
     const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     const DISABLED: [f32; 4] = [0.333, 0.333, 0.333, 1.0];
@@ -261,46 +272,137 @@ pub fn draw_menu(menu: &Menu, raster: &mut FontRaster, layout: &Layout, out: &mu
     const HOVER_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
     const SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
 
-    let (cw, ch) = (layout.cell_w, layout.cell_h);
-    let x0 = layout.origin_x + menu.col as f32 * cw;
-    let y0 = layout.origin_y + menu.row as f32 * ch;
-    let w = menu.width as f32 * cw;
-    let h = menu.height() as f32 * ch;
+    let (cw, ch) = (m.cell_w, m.cell_h);
+    let line = (ch / 16.0).round().max(1.0);
+    let mut swatches = Vec::new();
+    for panel in panels {
+        let rows = panel.height();
+        // Pop-in: reveal rows top-down.
+        let visible = ((panel.reveal(now) * rows as f32).ceil() as usize).clamp(1, rows);
+        let (x0, y0) = (panel.x, panel.y);
+        let w = panel.width as f32 * cw;
+        let h = visible as f32 * ch;
 
-    // Drop shadow: two cells right, one row down.
-    out.fg.push(quad([x0 + w, y0 + ch, 2.0 * cw, h], SHADOW));
-    out.fg
-        .push(quad([x0 + 2.0 * cw, y0 + h, w - 2.0 * cw, ch], SHADOW));
-    out.fg.push(quad([x0, y0, w, h], BG));
+        out.fg.push(quad([x0 + w, y0 + ch, 2.0 * cw, h], SHADOW));
+        out.fg
+            .push(quad([x0 + 2.0 * cw, y0 + h, w - 2.0 * cw, ch], SHADOW));
+        out.fg.push(quad([x0, y0, w, h], BG));
 
-    for (r, line) in menu.lines().iter().enumerate() {
-        let y = y0 + r as f32 * ch;
-        let color = match line.kind {
-            LineKind::Disabled => DISABLED,
-            LineKind::Hover => HOVER_TEXT,
-            _ => TEXT,
+        let ink_color = |ink: Ink| match ink {
+            Ink::Frame | Ink::Normal => TEXT,
+            Ink::Hover => HOVER_TEXT,
+            Ink::Disabled => DISABLED,
         };
-        if line.kind == LineKind::Hover {
-            out.fg.push(quad([x0 + cw, y, w - 2.0 * cw, ch], HOVER));
-        }
-        for (c, chr) in line.text.chars().enumerate() {
-            if chr == ' ' {
-                continue;
-            }
-            // Borders stay black even on disabled rows.
-            let is_border = c == 0 || c + 1 == menu.width;
-            let fg = if is_border { TEXT } else { color };
-            if let Some(g) = raster.glyph(chr, Style::default()) {
-                let x = x0 + c as f32 * cw;
-                out.fg.push(Instance {
-                    rect: [x + g.offset[0], y + g.offset[1], g.size[0], g.size[1]],
-                    uv: g.uv,
-                    color: fg,
-                    kind: 1.0,
-                });
+        for cmd in panel.draw() {
+            match cmd {
+                DrawCmd::Highlight { col, row, w } if row < visible => {
+                    out.fg.push(quad(
+                        [
+                            x0 + col as f32 * cw,
+                            y0 + row as f32 * ch,
+                            w as f32 * cw,
+                            ch,
+                        ],
+                        HOVER,
+                    ));
+                }
+                DrawCmd::Text {
+                    col,
+                    row,
+                    text,
+                    ink,
+                } if row < visible => {
+                    let color = ink_color(ink);
+                    for (k, c) in text.chars().enumerate() {
+                        if c == ' ' {
+                            continue;
+                        }
+                        if let Some(g) = raster.glyph_px(c, Style::default(), menu_px) {
+                            let x = x0 + (col + k) as f32 * cw;
+                            let y = y0 + row as f32 * ch;
+                            out.fg.push(Instance {
+                                rect: [x + g.offset[0], y + g.offset[1], g.size[0], g.size[1]],
+                                uv: g.uv,
+                                color,
+                                kind: 1.0,
+                            });
+                        }
+                    }
+                }
+                DrawCmd::Underline { col, row, ink } if row < visible => {
+                    let y = y0 + (row + 1) as f32 * ch - 2.0 * line;
+                    out.fg
+                        .push(quad([x0 + col as f32 * cw, y, cw, line], ink_color(ink)));
+                }
+                DrawCmd::Bar {
+                    col,
+                    row,
+                    w,
+                    frac,
+                    ink,
+                } if row < visible => {
+                    let color = ink_color(ink);
+                    let (x, bw) = (x0 + col as f32 * cw, w as f32 * cw);
+                    let mid = y0 + row as f32 * ch + ch / 2.0;
+                    // Track: a thin rule across the bar, with end ticks.
+                    out.fg
+                        .push(quad([x, (mid - line / 2.0).round(), bw, line], color));
+                    out.fg
+                        .push(quad([x, mid - ch * 0.25, line, ch * 0.5], color));
+                    out.fg.push(quad(
+                        [x + bw - line, mid - ch * 0.25, line, ch * 0.5],
+                        color,
+                    ));
+                    // Fill: about half a cell tall, snapped to whole pixels.
+                    let fw = (bw * frac).round();
+                    if fw > 0.0 {
+                        let r = [x, (mid - ch * 0.22).round(), fw, (ch * 0.44).round()];
+                        out.fg.push(quad(r, color));
+                    }
+                }
+                DrawCmd::Swatch {
+                    col,
+                    row,
+                    w,
+                    swatch,
+                } if row < visible => {
+                    // Inset by a pixel row so the swatch reads as a chip.
+                    let rect = [
+                        x0 + col as f32 * cw,
+                        y0 + row as f32 * ch + 2.0 * line,
+                        w as f32 * cw,
+                        ch - 4.0 * line,
+                    ];
+                    let o = line;
+                    out.fg.push(quad(
+                        [
+                            rect[0] - o,
+                            rect[1] - o,
+                            rect[2] + 2.0 * o,
+                            rect[3] + 2.0 * o,
+                        ],
+                        TEXT,
+                    ));
+                    match swatch {
+                        Swatch::Solid([r, g, b]) => out.fg.push(quad(rect, [r, g, b, 1.0])),
+                        Swatch::Rainbow => {
+                            let third = rect[2] / 3.0;
+                            for (k, c) in [[1.0, 0.2, 0.2], [0.2, 1.0, 0.2], [0.3, 0.4, 1.0]]
+                                .iter()
+                                .enumerate()
+                            {
+                                let r = [rect[0] + k as f32 * third, rect[1], third, rect[3]];
+                                out.fg.push(quad(r, [c[0], c[1], c[2], 1.0]));
+                            }
+                        }
+                    }
+                    swatches.push([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]);
+                }
+                _ => {}
             }
         }
     }
+    swatches
 }
 
 fn quad(rect: [f32; 4], color: [f32; 4]) -> Instance {

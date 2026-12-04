@@ -81,7 +81,11 @@ fn main() -> Result<()> {
     }
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let mut app = app::App::new(cfg, event_loop.create_proxy());
+    let mut app = app::App::new(
+        cfg,
+        config_path.or_else(Config::default_path),
+        event_loop.create_proxy(),
+    );
     event_loop.run_app(&mut app)?;
     match app.error.take() {
         Some(e) => Err(e),

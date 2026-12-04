@@ -16,5 +16,6 @@ png = "0.18.1"
 pollster = "1.0.3"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
+toml_edit = "0.25.21"
 wgpu = "30.0.2"
 winit = "0.30.13"

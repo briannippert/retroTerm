@@ -40,6 +40,7 @@ The icon source is `packaging/retroterm.svg`. After editing it, regenerate the P
 
 | Keys | Action |
 |---|---|
+| Right-click, Ctrl+Shift+M, Menu key | Open the menu |
 | Ctrl+Shift+C / V | Copy selection / paste (middle-click also pastes) |
 | Ctrl+Shift+P | Cycle phosphor: green → amber → white → color |
 | Ctrl+Shift+E | Toggle CRT effects |
@@ -56,7 +57,14 @@ The icon source is `packaging/retroterm.svg`. After editing it, regenerate the P
 
 * **Selection:** drag to select. Double-click selects a word and triple-click selects a line. Selection follows the screen curvature, so you select what you see.
 * **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
-* **Right-click menu:** copy, paste, select all, clear scrollback, phosphor choice, effects toggle, text size, fullscreen and quit. Use the mouse or the arrow keys, Enter and Esc. In mouse-aware apps, Shift+right-click opens it.
+* **Menu:** right-click (Shift+right-click in mouse-aware apps), or press Ctrl+Shift+M or the Menu key to open it at the text cursor. It has cascading submenus:
+  * **Phosphor:** green, amber, white or color, with color swatches, and CRT effects on/off.
+  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, color fringe, vignette, flicker, noise, hum bar, glass and brightness, plus animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
+  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro. A dot marks the one your settings match.
+  * **View:** text size and fullscreen.
+  * **New window, Save settings, About.** Save settings writes the current look and text size to your config file, keeping your comments.
+
+  Keys: ↑/↓ move, → opens a submenu, ← closes it, Enter or Space activates, Esc closes, and the underlined letter jumps straight to an item.
 * **Focus reporting** (mode 1004) is supported.
 
 ## Limitations

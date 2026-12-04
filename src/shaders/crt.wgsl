@@ -7,6 +7,7 @@ struct Crt {
     e: vec4<f32>, // phosphor rgb, effects enabled (0/1)
     f: vec4<f32>, // beam scale x, beam scale y, power flash, bell flash
     g: vec4<f32>, // overscan (bezel), tube outline curvature, unused, unused
+    swatch: array<vec4<f32>, 4>, // uv rects that keep their true color
 };
 
 @group(0) @binding(0) var screen_tex: texture_2d<f32>;
@@ -28,6 +29,16 @@ fn barrel(uv: vec2<f32>, k: f32) -> vec2<f32> {
 
 fn crt_map(uv: vec2<f32>) -> vec2<f32> {
     return barrel(uv, u.a.w);
+}
+
+// Whether texture uv `p` lies in one of the menu's color swatches.
+fn in_swatch(p: vec2<f32>) -> bool {
+    var hit = false;
+    for (var k = 0; k < 4; k++) {
+        let r = u.swatch[k];
+        hit = hit || (p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w);
+    }
+    return hit;
 }
 
 fn hash(p: vec2<f32>) -> f32 {
@@ -64,7 +75,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.e.w < 0.5) {
         // Effects off: a clean, flat (but still phosphor-tinted) screen.
         var flat_col = textureSampleLevel(screen_tex, samp, in.uv, 0.0).rgb;
-        if (mono) {
+        if (mono && !in_swatch(in.uv)) {
             flat_col = phos * luma(flat_col);
         }
         return vec4<f32>(flat_col, 1.0);
@@ -103,7 +114,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Color tubes get less glow so saturated colors don't wash out.
     col += glow * u.b.w * select(0.5, 1.0, mono);
 
-    if (mono) {
+    if (mono && !in_swatch(tp)) {
         let l = luma(col);
         col = phos * l + vec3<f32>(max(l - 0.85, 0.0) * 0.6);
     }

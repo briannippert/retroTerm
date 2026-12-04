@@ -18,9 +18,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::config::{Config, CrtConfig};
+use crate::config::{self, Config, CrtConfig};
 use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
-use crate::menu::{self, Action, Menu, MenuContext};
+use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
 use crate::render::atlas::FontRaster;
 use crate::render::crt::CrtUniforms;
 use crate::render::grid::{self, CursorStyle, Palette};
@@ -85,6 +85,7 @@ fn window_icon() -> Option<winit::window::Icon> {
 
 pub struct App {
     cfg: Config,
+    config_path: Option<std::path::PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
     state: Option<State>,
     pub error: Option<anyhow::Error>,
@@ -104,6 +105,11 @@ struct State {
     mouse: PhysicalPosition<f64>,
     selecting: bool,
     menu: Option<Menu>,
+    /// Left button held on a menu slider: dragging adjusts it.
+    menu_drag: bool,
+    toast: Option<Toast>,
+    /// Where "Save settings" writes.
+    config_path: Option<std::path::PathBuf>,
     swallow_release: bool,
     click_count: u8,
     last_click: Option<(Instant, (usize, usize))>,
@@ -124,9 +130,14 @@ struct State {
 }
 
 impl App {
-    pub fn new(cfg: Config, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(
+        cfg: Config,
+        config_path: Option<std::path::PathBuf>,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Self {
         App {
             cfg,
+            config_path,
             proxy,
             state: None,
             error: None,
@@ -198,6 +209,9 @@ impl App {
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
             menu: None,
+            menu_drag: false,
+            toast: None,
+            config_path: self.config_path.clone(),
             swallow_release: false,
             click_count: 0,
             last_click: None,
@@ -283,6 +297,8 @@ impl State {
                 .is_some_and(|t| now - t < Duration::from_millis(300))
             || now - self.last_damage < SETTLE
             || self.screenshot.is_some()
+            || self.toast.is_some()
+            || self.menu.as_ref().is_some_and(|m| m.animating(now))
     }
 
     // ------------------------------------------------------------ clipboard
@@ -318,18 +334,46 @@ impl State {
         let m = self.mods;
 
         if self.menu.is_some() {
-            match &ev.logical_key {
-                Key::Named(NamedKey::Escape) => self.close_menu(),
-                Key::Named(NamedKey::ArrowUp) => self.menu_hover(-1),
-                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => self.menu_hover(1),
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
-                    if let Some(action) = self.menu.as_ref().and_then(|m| m.hovered_action()) {
-                        self.close_menu();
-                        self.perform(action);
-                    }
+            let key = match &ev.logical_key {
+                Key::Named(NamedKey::Escape) => Some(menu::Key::Escape),
+                Key::Named(NamedKey::ArrowUp) => Some(menu::Key::Up),
+                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
+                    Some(menu::Key::Down)
                 }
-                _ => self.close_menu(),
+                Key::Named(NamedKey::ArrowLeft) => Some(menu::Key::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(menu::Key::Right),
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => Some(menu::Key::Enter),
+                Key::Named(NamedKey::ContextMenu) => Some(menu::Key::Escape),
+                Key::Character(c) if !m.control_key() && !m.alt_key() => {
+                    c.chars().next().map(menu::Key::Char)
+                }
+                _ => None,
+            };
+            let toggle = m.control_key()
+                && m.shift_key()
+                && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM);
+            if toggle {
+                self.close_menu();
+            } else if let Some(key) = key {
+                let metrics = self.menu_metrics();
+                let action = self
+                    .menu
+                    .as_mut()
+                    .and_then(|menu| menu.key(key, &metrics, Instant::now()));
+                if let Some(action) = action {
+                    self.menu_action(action);
+                }
+                self.damage();
             }
+            return;
+        }
+
+        if matches!(ev.logical_key, Key::Named(NamedKey::ContextMenu))
+            || (m.control_key()
+                && m.shift_key()
+                && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM))
+        {
+            self.open_menu_at_cursor();
             return;
         }
 
@@ -439,12 +483,126 @@ impl State {
                     .then_some(Fullscreen::Borderless(None));
                 self.window.set_fullscreen(fs);
             }
+            Action::ToggleAnimate => self.crt.animate = !self.crt.animate,
+            Action::TogglePowerOn => self.crt.power_on = !self.crt.power_on,
+            Action::ResetEffects => {
+                self.crt = CrtConfig {
+                    phosphor: self.crt.phosphor,
+                    ..CrtConfig::default()
+                };
+            }
+            Action::SetParam(param, v) => param.set(&mut self.crt, v),
+            Action::Preset(p) => self.crt = p.apply(&self.crt),
+            Action::NewWindow => self.new_window(),
+            Action::SaveSettings => self.save_settings(),
+            Action::About => {
+                let metrics = self.menu_metrics();
+                self.menu = Some(Menu::about(self.menu_ctx(), &metrics, Instant::now()));
+            }
+            Action::CloseMenu => self.close_menu(),
             Action::Quit => self.begin_power_off(),
         }
         self.damage();
     }
 
-    fn open_menu(&mut self) {
+    /// Run an action chosen in the menu. Look-and-feel tweaks keep the menu
+    /// open so you can see the result and keep adjusting.
+    fn menu_action(&mut self, action: Action) {
+        let keep_open = matches!(
+            action,
+            Action::SetParam(..)
+                | Action::Phosphor(_)
+                | Action::Preset(_)
+                | Action::ToggleEffects
+                | Action::ToggleAnimate
+                | Action::TogglePowerOn
+                | Action::ResetEffects
+                | Action::FontLarger
+                | Action::FontSmaller
+                | Action::FontReset
+        );
+        if !keep_open && !matches!(action, Action::About) {
+            self.close_menu();
+        }
+        self.perform(action);
+        if keep_open {
+            let (ctx, metrics) = (self.menu_ctx(), self.menu_metrics());
+            if let Some(menu) = self.menu.as_mut() {
+                menu.refresh(ctx, &metrics);
+            }
+        }
+    }
+
+    fn new_window(&mut self) {
+        let spawned = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("--phosphor")
+                .arg(self.crt.phosphor.name())
+                .stdin(std::process::Stdio::null())
+                .spawn()
+        });
+        match spawned {
+            // Reap the child when it exits so it doesn't linger as a zombie.
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => self.toast(format!("New window failed: {e}")),
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            self.toast("No config directory found".into());
+            return;
+        };
+        match config::save(&path, &self.crt, self.font_px) {
+            Ok(()) => {
+                let shown = match dirs::home_dir()
+                    .and_then(|h| path.strip_prefix(h).ok().map(|p| p.to_path_buf()))
+                {
+                    Some(rel) => format!("~/{}", rel.display()),
+                    None => path.display().to_string(),
+                };
+                self.toast(format!("Settings saved to {shown}"));
+            }
+            Err(e) => {
+                log::error!("saving settings: {e:#}");
+                self.toast(format!("Save failed: {e}"));
+            }
+        }
+    }
+
+    fn toast(&mut self, text: String) {
+        let metrics = self.menu_metrics();
+        self.toast = Some(Toast::new(text, &metrics, Instant::now()));
+        self.damage();
+    }
+
+    /// Pixel size of menu text: half the terminal text, never below the
+    /// native 8x16 VGA size.
+    fn menu_px(&self) -> f32 {
+        let native = 16.0 * self.scale.round().max(1.0);
+        (self.font_px * self.scale / 2.0).round().max(native)
+    }
+
+    fn menu_metrics(&self) -> Metrics {
+        let (cell_w, cell_h, _) = self.renderer.raster.metrics(self.menu_px());
+        let l = &self.layout;
+        Metrics {
+            cell_w,
+            cell_h,
+            bounds: [
+                l.origin_x,
+                l.origin_y,
+                l.origin_x + l.cols as f32 * l.cell_w,
+                l.origin_y + l.rows as f32 * l.cell_h,
+            ],
+        }
+    }
+
+    fn menu_ctx(&self) -> MenuContext {
         let has_selection = self
             .session
             .term
@@ -452,63 +610,72 @@ impl State {
             .selection
             .as_ref()
             .is_some_and(|s| !s.is_empty());
-        let ctx = MenuContext {
+        MenuContext {
             has_selection,
             can_paste: self.clipboard.is_some(),
-            phosphor: self.crt.phosphor,
-            effects: self.crt.enabled,
             fullscreen: self.window.fullscreen().is_some(),
-        };
-        let (col, row, _) = self.mouse_cell();
-        let mut menu = Menu::open(
-            menu::entries(&ctx),
-            col,
-            row,
-            self.layout.cols,
-            self.layout.rows,
-        );
-        menu.hover_at(col, row);
-        self.menu = Some(menu);
+            crt: self.crt.clone(),
+        }
+    }
+
+    fn open_menu_at(&mut self, at: (f32, f32)) {
+        let metrics = self.menu_metrics();
+        self.menu = Some(Menu::open(self.menu_ctx(), at, &metrics, Instant::now()));
         self.damage();
     }
 
+    /// Keyboard open: anchor at the text cursor, first item highlighted.
+    fn open_menu_at_cursor(&mut self) {
+        let (col, row) = {
+            let term = self.session.term.lock();
+            let p = term.grid().cursor.point;
+            let row = p.line.0 + term.grid().display_offset() as i32;
+            (p.column.0, row.max(0) as usize)
+        };
+        let l = &self.layout;
+        let at = (
+            l.origin_x + (col + 1) as f32 * l.cell_w,
+            l.origin_y + (row + 1) as f32 * l.cell_h,
+        );
+        self.open_menu_at(at);
+        let metrics = self.menu_metrics();
+        if let Some(menu) = self.menu.as_mut() {
+            menu.key(menu::Key::Down, &metrics, Instant::now());
+        }
+    }
+
     fn close_menu(&mut self) {
+        self.menu_drag = false;
         if self.menu.take().is_some() {
             self.damage();
         }
     }
 
-    fn menu_hover(&mut self, delta: i32) {
-        if let Some(m) = self.menu.as_mut() {
-            m.move_hover(delta);
-        }
-        self.damage();
-    }
-
     /// Mouse handling while the menu is open; always consumes the event.
     fn menu_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        let (col, row, _) = self.mouse_cell();
+        let (x, y) = self.mouse_tex_px();
+        let metrics = self.menu_metrics();
+        let now = Instant::now();
         match (button, state) {
-            (MouseButton::Right, ElementState::Pressed) => self.open_menu(),
-            (MouseButton::Left, ElementState::Released) => {
-                let Some(menu) = self.menu.as_ref() else {
-                    return;
-                };
-                if let Some(action) = menu.item_at(col, row).and_then(|i| menu.action(i)) {
-                    self.close_menu();
-                    self.perform(action);
-                } else if !menu.contains(col, row) {
-                    self.close_menu();
-                }
+            (_, ElementState::Released) => {
+                self.menu_drag = false;
+                self.swallow_release = false;
             }
-            (_, ElementState::Pressed)
-                if self.menu.as_ref().is_some_and(|m| !m.contains(col, row)) =>
-            {
-                self.close_menu();
-                // Swallow the matching release too.
+            (MouseButton::Right, ElementState::Pressed) => self.open_menu_at((x, y)),
+            (_, ElementState::Pressed) => {
+                // The release that follows belongs to the menu too.
                 self.swallow_release = true;
+                let click = self.menu.as_mut().map(|m| m.click(x, y, &metrics, now));
+                match click {
+                    Some(Click::Action(a)) if button == MouseButton::Left => {
+                        self.menu_drag = matches!(a, Action::SetParam(..));
+                        self.menu_action(a);
+                    }
+                    Some(Click::Outside) => self.close_menu(),
+                    _ => {}
+                }
+                self.damage();
             }
-            _ => {}
         }
     }
 
@@ -521,6 +688,12 @@ impl State {
     /// Viewport cell under the mouse, following the CRT warp:
     /// (column, row, past the cell midpoint).
     fn mouse_cell(&self) -> (usize, usize, bool) {
+        let (x, y) = self.mouse_tex_px();
+        self.layout.cell_at(x, y)
+    }
+
+    /// Mouse position in screen-texture pixels, following the CRT warp.
+    fn mouse_tex_px(&self) -> (f32, f32) {
         let (w, h) = self.renderer.size();
         let uv = [
             self.mouse.x as f32 / w as f32,
@@ -531,7 +704,7 @@ impl State {
         } else {
             uv
         };
-        self.layout.cell_at(t[0] * w as f32, t[1] * h as f32)
+        (t[0] * w as f32, t[1] * h as f32)
     }
 
     /// Terminal grid point under the mouse (accounts for scrollback).
@@ -588,6 +761,9 @@ impl State {
             self.menu_mouse_button(button, state);
             return;
         }
+        if self.swallow_release && pressed {
+            self.swallow_release = false;
+        }
         if self.swallow_release && !pressed {
             self.swallow_release = false;
             return;
@@ -632,7 +808,10 @@ impl State {
                 self.damage();
             }
             (MouseButton::Middle, ElementState::Pressed) => self.paste(),
-            (MouseButton::Right, ElementState::Pressed) => self.open_menu(),
+            (MouseButton::Right, ElementState::Pressed) => {
+                let at = self.mouse_tex_px();
+                self.open_menu_at(at);
+            }
             _ => {}
         }
     }
@@ -640,8 +819,20 @@ impl State {
     fn on_mouse_move(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse = pos;
         if self.menu.is_some() {
-            let (col, row, _) = self.mouse_cell();
-            if self.menu.as_mut().is_some_and(|m| m.hover_at(col, row)) {
+            let (x, y) = self.mouse_tex_px();
+            let metrics = self.menu_metrics();
+            let now = Instant::now();
+            let Some(menu) = self.menu.as_mut() else {
+                return;
+            };
+            let mut changed = menu.hover(x, y, &metrics, now);
+            if self.menu_drag
+                && let Some(action) = menu.drag(x, y, &metrics)
+            {
+                self.menu_action(action);
+                changed = true;
+            }
+            if changed {
                 self.damage();
             }
             return;
@@ -677,7 +868,20 @@ impl State {
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         if self.menu.is_some() {
-            self.close_menu();
+            let steps = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
+                MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
+            };
+            let (x, y) = self.mouse_tex_px();
+            let metrics = self.menu_metrics();
+            let action = self
+                .menu
+                .as_mut()
+                .and_then(|m| m.wheel(x, y, steps, &metrics));
+            if let Some(action) = action {
+                self.menu_action(action);
+            }
+            self.damage();
             return;
         }
         let lines = match delta {
@@ -805,8 +1009,28 @@ impl State {
             )
         };
         let mut cells = cells;
-        if let Some(menu) = &self.menu {
-            grid::draw_menu(menu, &mut self.renderer.raster, &self.layout, &mut cells);
+        if self.toast.as_ref().is_some_and(|t| now >= t.until) {
+            self.toast = None;
+        }
+        let mut swatches = Vec::new();
+        if self.menu.is_some() || self.toast.is_some() {
+            let metrics = self.menu_metrics();
+            let menu_px = self.menu_px();
+            let mut panels: Vec<&menu::Panel> = Vec::new();
+            if let Some(menu) = &self.menu {
+                panels.extend(menu.panels.iter());
+            }
+            if let Some(t) = &self.toast {
+                panels.push(&t.panel);
+            }
+            swatches = grid::draw_overlay(
+                &panels,
+                &mut self.renderer.raster,
+                menu_px,
+                &metrics,
+                now,
+                &mut cells,
+            );
         }
 
         let c = &self.crt;
@@ -838,7 +1062,16 @@ impl State {
             e: [ph[0], ph[1], ph[2], c.enabled as u32 as f32],
             f: [beam[0], beam[1], beam[2], bell],
             g: [OVERSCAN, c.tube_curvature, 0.0, 0.0],
+            swatch: [[0.0; 4]; 4],
         };
+        for (slot, r) in uniforms.swatch.iter_mut().zip(&swatches) {
+            *slot = [
+                r[0] / w as f32,
+                r[1] / h as f32,
+                r[2] / w as f32,
+                r[3] / h as f32,
+            ];
+        }
         if !c.animate {
             uniforms.c[2] = 0.0; // no flicker
             uniforms.c[3] = 0.0; // no noise

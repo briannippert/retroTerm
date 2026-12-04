@@ -14,6 +14,8 @@ pub struct CrtUniforms {
     pub e: [f32; 4],
     pub f: [f32; 4],
     pub g: [f32; 4],
+    /// Up to four rects (texture uv x0,y0,x1,y1) shown without mono tint.
+    pub swatch: [[f32; 4]; 4],
 }
 
 struct Targets {

@@ -1838,6 +1838,7 @@ dependencies = [
  "pollster",
  "serde",
  "toml",
+ "toml_edit",
  "wgpu",
  "winit",
 ]
@@ -2255,6 +2256,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
