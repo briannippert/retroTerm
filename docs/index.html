@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en" data-phosphor="green">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>retroTerm: a GPU-accelerated CRT terminal emulator</title>
+<meta name="description" content="retroTerm is a GPU-accelerated terminal emulator written in Rust that looks like an old CRT: curvature, scanlines, phosphor glow, degauss and all.">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=VT323&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #050805;
+    --panel: #0a110b;
+    --line: #183a1f;
+    --ph: #33ff66;
+    --ph-dim: #1f9a40;
+    --ph-glow: rgba(51, 255, 102, .45);
+    --text: #b9f5c8;
+    --muted: #6fa77d;
+    --display: "VT323", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+    --mono: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  }
+  html[data-phosphor="amber"] {
+    --bg: #0a0702; --panel: #130d04; --line: #3d2a0c;
+    --ph: #ffb000; --ph-dim: #a87300; --ph-glow: rgba(255, 176, 0, .45);
+    --text: #f7ddb0; --muted: #b08a50;
+  }
+  html[data-phosphor="white"] {
+    --bg: #07080a; --panel: #0e1014; --line: #2a2e36;
+    --ph: #e8f0ff; --ph-dim: #8a93a6; --ph-glow: rgba(220, 232, 255, .35);
+    --text: #dde3ee; --muted: #8c93a3;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.6 var(--mono);
+    transition: background .4s, color .4s;
+  }
+  /* faint scanlines across the whole page */
+  body::after {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 100;
+    background: repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0 2px, rgba(0,0,0,.18) 2px 3px);
+  }
+  a { color: var(--ph); text-decoration: none; }
+  a:hover { text-decoration: underline; text-shadow: 0 0 8px var(--ph-glow); }
+  code, kbd { font-family: var(--mono); font-size: .92em; }
+  code { color: var(--ph); }
+  kbd {
+    display: inline-block; padding: 0 .45em; border: 1px solid var(--line);
+    border-bottom-width: 2px; border-radius: 4px; background: var(--panel); color: var(--ph);
+    white-space: nowrap;
+  }
+
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+  /* ---------- nav ---------- */
+  nav {
+    position: sticky; top: 0; z-index: 50;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(6px);
+    border-bottom: 1px solid var(--line);
+  }
+  nav .wrap { display: flex; align-items: center; gap: 24px; height: 56px; }
+  .brand { display: flex; align-items: center; gap: 10px; font: 28px/1 var(--display); color: var(--ph); text-shadow: 0 0 10px var(--ph-glow); }
+  .brand img { width: 28px; height: 28px; image-rendering: pixelated; }
+  .brand:hover { text-decoration: none; }
+  nav ul { display: flex; gap: 20px; list-style: none; margin: 0 0 0 auto; padding: 0; }
+  nav ul a { color: var(--muted); font-size: 14px; }
+  nav ul a:hover { color: var(--ph); }
+  @media (max-width: 720px) { nav ul { display: none; } }
+
+  /* ---------- phosphor picker ---------- */
+  .picker { display: flex; gap: 6px; margin-left: 8px; }
+  .picker button {
+    width: 18px; height: 18px; border-radius: 50%; cursor: pointer; padding: 0;
+    border: 2px solid transparent; outline-offset: 2px;
+  }
+  .picker button[data-p="green"] { background: #33ff66; }
+  .picker button[data-p="amber"] { background: #ffb000; }
+  .picker button[data-p="white"] { background: #e8f0ff; }
+  .picker button[aria-pressed="true"] { border-color: var(--bg); outline: 2px solid var(--ph); }
+
+  /* ---------- hero ---------- */
+  header.hero { padding: 72px 0 48px; }
+  .hero-grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 48px; align-items: center; }
+  @media (max-width: 900px) { .hero-grid { grid-template-columns: 1fr; } }
+  h1 {
+    font: 84px/0.9 var(--display); margin: 0 0 18px; color: var(--ph);
+    text-shadow: 0 0 6px var(--ph-glow), 0 0 28px var(--ph-glow);
+    letter-spacing: 1px;
+  }
+  .tagline { font-size: 19px; color: var(--text); margin: 0 0 28px; max-width: 32em; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    font: 22px/1 var(--display); padding: 12px 22px; border-radius: 4px;
+    border: 1px solid var(--ph); color: var(--ph); background: transparent;
+    transition: background .15s, color .15s, box-shadow .15s;
+  }
+  .btn:hover { text-decoration: none; box-shadow: 0 0 18px var(--ph-glow); }
+  .btn.primary { background: var(--ph); color: var(--bg); }
+  .meta { margin-top: 22px; font-size: 13px; color: var(--muted); }
+
+  /* ---------- CRT monitor ---------- */
+  .monitor {
+    background: linear-gradient(160deg, #2b2b27, #161614 60%, #0e0e0c);
+    border-radius: 26px; padding: 26px 26px 44px;
+    box-shadow: 0 30px 60px rgba(0,0,0,.6), inset 0 2px 0 rgba(255,255,255,.07);
+    position: relative;
+  }
+  .monitor::after { /* power LED */
+    content: ""; position: absolute; right: 34px; bottom: 17px; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--ph); box-shadow: 0 0 8px var(--ph);
+  }
+  .monitor .label { position: absolute; left: 34px; bottom: 12px; font: 16px var(--display); color: #6a6a62; letter-spacing: 2px; }
+  .tube {
+    position: relative; overflow: hidden; aspect-ratio: 4 / 3;
+    border-radius: 22px / 28px; background: #020402;
+    box-shadow: inset 0 0 50px rgba(0,0,0,.95), inset 0 0 6px rgba(0,0,0,1);
+  }
+  html[data-phosphor="amber"] .tube { background: #050300; }
+  .screen {
+    position: absolute; inset: 0; padding: 22px 26px;
+    font: 21px/1.12 var(--display); color: var(--ph);
+    text-shadow: 0 0 3px var(--ph), 0 0 14px var(--ph-glow);
+    white-space: pre-wrap; word-break: break-all;
+    animation: flicker 4s infinite steps(1);
+  }
+  .tube::before { /* scanlines + vignette */
+    content: ""; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+    background:
+      radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,.65) 100%),
+      repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0 2px, rgba(0,0,0,.35) 2px 3px);
+  }
+  .tube::after { /* hum bar + glass reflection */
+    content: ""; position: absolute; inset: 0; z-index: 3; pointer-events: none;
+    background:
+      linear-gradient(to bottom, rgba(255,255,255,0) 0%, rgba(255,255,255,.035) 50%, rgba(255,255,255,0) 100%) 0 -30% / 100% 30% no-repeat,
+      radial-gradient(ellipse at 28% 18%, rgba(255,255,255,.08), rgba(255,255,255,0) 45%);
+    animation: hum 7s linear infinite;
+  }
+  .cursor { display: inline-block; width: .55em; background: var(--ph); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @keyframes flicker { 0%, 100% { opacity: 1; } 47% { opacity: .94; } 48% { opacity: 1; } 81% { opacity: .97; } }
+  @keyframes hum { from { background-position: 0 -40%, 0 0; } to { background-position: 0 140%, 0 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    .screen, .tube::after, .cursor { animation: none; }
+  }
+
+  /* ---------- sections ---------- */
+  section { padding: 64px 0; border-top: 1px solid var(--line); }
+  h2 { font: 48px/1 var(--display); color: var(--ph); margin: 0 0 8px; text-shadow: 0 0 12px var(--ph-glow); }
+  h2::before { content: "> "; color: var(--ph-dim); }
+  .lead { color: var(--muted); margin: 0 0 32px; max-width: 46em; }
+  h3 { font: 26px/1.1 var(--display); color: var(--ph); margin: 0 0 8px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 20px;
+    transition: border-color .2s, box-shadow .2s;
+  }
+  .card:hover { border-color: var(--ph-dim); box-shadow: 0 0 20px rgba(0,0,0,.4), 0 0 0 1px var(--ph-dim) inset; }
+  .card p { margin: 0; font-size: 14.5px; color: var(--text); opacity: .88; }
+
+  .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 800px) { .shots { grid-template-columns: 1fr; } }
+  figure { margin: 0; }
+  figure img { width: 100%; height: auto; display: block; border-radius: 6px; border: 1px solid var(--line); }
+  figcaption { font-size: 13px; color: var(--muted); margin-top: 8px; }
+
+  .pipeline { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 28px; font: 22px var(--display); }
+  .pipeline span { border: 1px solid var(--ph-dim); color: var(--ph); padding: 6px 14px; border-radius: 4px; background: var(--panel); }
+  .pipeline i { color: var(--ph-dim); font-style: normal; }
+
+  /* ---------- downloads ---------- */
+  .platforms { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 32px; }
+  @media (max-width: 800px) { .platforms { grid-template-columns: 1fr; } }
+  .platforms .card { display: flex; flex-direction: column; gap: 10px; }
+  .platforms .pkg { font-size: 14px; color: var(--muted); }
+  .platforms .note { font-size: 13px; color: var(--muted); margin-top: auto; }
+
+  pre {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 16px 18px; overflow-x: auto; margin: 0 0 16px; font-size: 14.5px; line-height: 1.55;
+  }
+  pre code { color: var(--text); }
+  pre .c { color: var(--muted); }
+  pre .p { color: var(--ph); user-select: none; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font: 22px var(--display); color: var(--ph); font-weight: normal; }
+  td:first-child { white-space: nowrap; }
+  @media (max-width: 640px) { td:first-child { white-space: normal; } }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+  @media (max-width: 860px) { .two { grid-template-columns: 1fr; } }
+  ul.ticks { list-style: none; padding: 0; margin: 0; }
+  ul.ticks li { padding: 4px 0 4px 1.4em; position: relative; font-size: 14.5px; }
+  ul.ticks li::before { content: "■"; position: absolute; left: 0; color: var(--ph-dim); font-size: 11px; top: 8px; }
+
+  footer { border-top: 1px solid var(--line); padding: 32px 0 48px; color: var(--muted); font-size: 13px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="favicon.png" alt="">retroTerm</a>
+    <ul>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#screenshots">Screenshots</a></li>
+      <li><a href="#download">Download</a></li>
+      <li><a href="#keys">Hotkeys</a></li>
+      <li><a href="@PROJECT_URL@">Source</a></li>
+    </ul>
+    <div class="picker" role="group" aria-label="Phosphor color">
+      <button data-p="green" aria-pressed="true" title="Green phosphor"></button>
+      <button data-p="amber" aria-pressed="false" title="Amber phosphor"></button>
+      <button data-p="white" aria-pressed="false" title="White phosphor"></button>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap hero-grid">
+    <div>
+      <h1>retroTerm</h1>
+      <p class="tagline">A GPU-accelerated terminal emulator that looks like an old CRT. It has a curved tube, scanlines, phosphor glow and afterglow, and it even degausses. Written in Rust.</p>
+      <div class="cta">
+        <a class="btn primary" href="#download">▼ Download</a>
+        <a class="btn" href="@PROJECT_URL@">View source</a>
+      </div>
+      <p class="meta">Linux · macOS · Windows &nbsp;|&nbsp; wgpu + winit + alacritty_terminal</p>
+    </div>
+    <div class="monitor" aria-hidden="true">
+      <div class="tube"><div class="screen" id="screen"></div></div>
+      <span class="label">RETROTERM</span>
+    </div>
+  </div>
+</header>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Features</h2>
+    <p class="lead">It's a real terminal, built on the same VT core as Alacritty, and every frame goes through a CRT shader pipeline before it reaches your screen.</p>
+    <div class="pipeline">
+      <span>cell grid</span><i>→</i><span>phosphor decay</span><i>→</i><span>glow + halation</span><i>→</i><span>CRT composite</span>
+    </div>
+    <div class="grid">
+      <div class="card"><h3>The full tube</h3><p>All in linear light: scanlines that swell with brightness, aperture-grille, slot or shadow masks on color tubes, misconvergence, glow plus halation, a hum bar rolling at the mains beat, sync jitter and a glass reflection.</p></div>
+      <div class="card"><h3>Real phosphors</h3><p>Afterglow follows each phosphor's own decay curve: amber has a long tail, and on a color tube blue fades first. On 120 Hz+ displays, beam simulation draws a rolling 60 Hz scan.</p></div>
+      <div class="card"><h3>Phosphors</h3><p>Green, amber, paper white, full color, or a custom phosphor in any hue you like. <kbd>Ctrl+Shift+P</kbd> cycles through them.</p></div>
+      <div class="card"><h3>Live tuning</h3><p>Right-click for a cascading menu of live sliders for every effect, built-in presets, and up to nine of your own saved looks.</p></div>
+      <div class="card"><h3>Degauss</h3><p><kbd>Ctrl+Shift+D</kbd> shakes the picture, swirls rainbow blotches across it, and plays the matching “bwong”.</p></div>
+      <div class="card"><h3>Burn-in</h3><p>Optional. Text that stays put for minutes slowly burns into the phosphor and heals over about half an hour.</p></div>
+      <div class="card"><h3>Synthesized sound</h3><p>Relay thunk and mains hum at power-on, a zap at power-off, a PC-speaker bell and optional key clicks. No audio files; it's all generated in code.</p></div>
+      <div class="card"><h3>Screen savers</h3><p>A starfield, character rain, a bouncing logo or a blank tube, all drawn as text inside the CRT.</p></div>
+      <div class="card"><h3>Tabs</h3><p>Shell-titled tabs with a ♪ marker for background bells. New tabs open in the current directory.</p></div>
+      <div class="card"><h3>Find &amp; links</h3><p>Regex search through the scrollback with live highlighting. <kbd>Ctrl</kbd>+click opens URLs and OSC 8 hyperlinks, even when they wrap.</p></div>
+      <div class="card"><h3>Mouse that fits the curve</h3><p>Selection follows the screen curvature, so you select what you see. Mouse-aware apps get SGR and legacy reporting.</p></div>
+      <div class="card"><h3>Remembers you</h3><p>On quit it writes back whatever you changed, keeps the comments in your config, and starts the next launch where you left off.</p></div>
+      <div class="card"><h3>VGA by default</h3><p>Uses the IBM VGA 8×16 font if it's installed. Otherwise it falls back to DejaVu Sans Mono, Menlo or Consolas.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="screenshots">
+  <div class="wrap">
+    <h2>Screenshots</h2>
+    <p class="lead">Real frames, captured with <code>RETROTERM_SCREENSHOT=out.png</code>.</p>
+    <div class="shots">
+      <figure><a href="green-git.webp"><img src="green-git.webp" alt="retroTerm with green phosphor showing git log and wc output" loading="lazy" width="1920" height="942"></a><figcaption>Green phosphor: everyday shell work</figcaption></figure>
+      <figure><a href="amber-vim.webp"><img src="amber-vim.webp" alt="retroTerm with amber phosphor editing its own CRT shader in vim" loading="lazy" width="1920" height="942"></a><figcaption>Amber phosphor: editing retroTerm's own CRT shader in <code>vim</code></figcaption></figure>
+      <figure><a href="color-palette.webp"><img src="color-palette.webp" alt="retroTerm in color mode showing the 16 and 256 color palettes" loading="lazy" width="1920" height="942"></a><figcaption>Color mode: the 16-color and 256-color palettes, plus bold, italic and underline</figcaption></figure>
+      <figure><a href="white-man.webp"><img src="white-man.webp" alt="retroTerm with white phosphor showing the bash man page" loading="lazy" width="1920" height="942"></a><figcaption>Paper-white phosphor: <code>man bash</code></figcaption></figure>
+      <figure><a href="amber-htop.png"><img src="amber-htop.png" alt="retroTerm with amber phosphor running htop" loading="lazy" width="1280" height="628"></a><figcaption>Amber phosphor running <code>htop</code></figcaption></figure>
+      <figure><a href="green.png"><img src="green.png" alt="retroTerm with green phosphor" loading="lazy" width="1280" height="628"></a><figcaption>Green phosphor</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <h2>Download</h2>
+    <p class="lead">CI builds packages for all three platforms on every push. Tagged versions are attached to a release.</p>
+    <div class="platforms">
+      <div class="card">
+        <h3>Linux</h3>
+        <div class="pkg"><code>.deb</code> and <code>.tar.gz</code> (x86_64)</div>
+        <a class="btn" href="@PROJECT_URL@/-/releases">Releases →</a>
+        <div class="note">Installs a desktop entry with amber, white and color quick-launch actions.</div>
+      </div>
+      <div class="card">
+        <h3>macOS</h3>
+        <div class="pkg">Universal <code>.dmg</code> (Apple Silicon + Intel)</div>
+        <a class="btn" href="@PROJECT_URL@/-/releases">Releases →</a>
+        <div class="note">The app isn't notarized. The first time, right-click retroTerm.app and choose <b>Open</b>.</div>
+      </div>
+      <div class="card">
+        <h3>Windows</h3>
+        <div class="pkg"><code>.zip</code> with <code>retroterm.exe</code> (x86_64)</div>
+        <a class="btn" href="@PROJECT_URL@/-/releases">Releases →</a>
+        <div class="note">There's no console window, so <code>--help</code> output isn't visible.</div>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Build from source</h3>
+<pre><code><span class="c"># Debian/Ubuntu needs ALSA headers for sound</span>
+<span class="p">$ </span>sudo apt install libasound2-dev pkg-config
+
+<span class="p">$ </span>git clone @PROJECT_URL@.git
+<span class="p">$ </span>cd retroTerm
+<span class="p">$ </span>cargo run --release
+<span class="p">$ </span>cargo run --release -- --phosphor amber
+<span class="p">$ </span>cargo run --release -- -e htop</code></pre>
+      </div>
+      <div>
+        <h3>Config</h3>
+        <p style="font-size:14.5px;margin-top:0">Every field is optional. See <a href="@PROJECT_URL@/-/blob/main/config.example.toml"><code>config.example.toml</code></a> for all the settings.</p>
+        <table>
+          <tr><td>Linux</td><td><code>~/.config/retroterm/config.toml</code></td></tr>
+          <tr><td>macOS</td><td><code>~/Library/Application Support/retroterm/config.toml</code></td></tr>
+          <tr><td>Windows</td><td><code>%APPDATA%\retroterm\config.toml</code></td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="keys">
+  <div class="wrap">
+    <h2>Hotkeys</h2>
+    <p class="lead">Everything is also in the right-click menu, and the underlined letters jump straight to an item.</p>
+    <div class="two">
+      <table>
+        <tr><th>Keys</th><th>Action</th></tr>
+        <tr><td>Right-click, <kbd>Ctrl+Shift+M</kbd></td><td>Open the menu</td></tr>
+        <tr><td><kbd>Ctrl+Shift+C</kbd> / <kbd>V</kbd></td><td>Copy / paste</td></tr>
+        <tr><td><kbd>Ctrl+Shift+P</kbd></td><td>Cycle phosphor</td></tr>
+        <tr><td><kbd>Ctrl+Shift+E</kbd></td><td>Toggle CRT effects</td></tr>
+        <tr><td><kbd>Ctrl+Shift+D</kbd></td><td>Degauss</td></tr>
+        <tr><td><kbd>Ctrl+Shift+F</kbd></td><td>Find in scrollback</td></tr>
+        <tr><td><kbd>F11</kbd></td><td>Fullscreen</td></tr>
+      </table>
+      <table>
+        <tr><th>Keys</th><th>Action</th></tr>
+        <tr><td><kbd>Ctrl+Shift+=</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>Font size up / down / reset</td></tr>
+        <tr><td><kbd>Shift+PgUp</kbd> / <kbd>PgDn</kbd></td><td>Scrollback</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+click</td><td>Open link</td></tr>
+        <tr><td><kbd>Ctrl+Shift+T</kbd> / <kbd>W</kbd></td><td>New / close tab</td></tr>
+        <tr><td><kbd>Ctrl+Tab</kbd>, <kbd>Ctrl+PgDn</kbd></td><td>Next tab</td></tr>
+        <tr><td><kbd>Ctrl+Shift+1</kbd> … <kbd>9</kbd></td><td>Go to tab 1–9</td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>retroTerm · built with Rust, wgpu, winit and alacritty_terminal</span>
+    <a href="@PROJECT_URL@">Source &amp; issues →</a>
+  </div>
+</footer>
+
+<script>
+  // Phosphor picker
+  const root = document.documentElement;
+  const buttons = document.querySelectorAll('.picker button');
+  function setPhosphor(p) {
+    root.dataset.phosphor = p;
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.p === p)));
+    try { localStorage.setItem('phosphor', p); } catch (e) {}
+  }
+  buttons.forEach(b => b.addEventListener('click', () => setPhosphor(b.dataset.p)));
+  try { const saved = localStorage.getItem('phosphor'); if (saved) setPhosphor(saved); } catch (e) {}
+
+  // Typing demo inside the CRT
+  const screen = document.getElementById('screen');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const script = [
+    { out: 'retroTerm 0.1 — phosphor warm.\n\n' },
+    { cmd: 'uname -sm' },
+    { out: 'Linux x86_64\n' },
+    { cmd: 'ls ~/projects' },
+    { out: 'bbs-client  modem-tones  retroTerm  zork-notes\n' },
+    { cmd: 'cat motd.txt' },
+    { out: '+--------------------------------+\n|  WELCOME TO THE MAINFRAME      |\n|  80 COLUMNS OF PURE NOSTALGIA  |\n+--------------------------------+\n' },
+    { cmd: 'degauss --now' },
+    { out: '*bwong*\n' },
+  ];
+  const prompt = 'user@crt:~$ ';
+  const cursor = '<span class="cursor">&nbsp;</span>';
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  let text = '';
+  const draw = () => { screen.innerHTML = esc(text) + cursor; };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  async function run() {
+    for (;;) {
+      text = '';
+      for (const step of script) {
+        if (step.out) { text += step.out; draw(); await sleep(reduce ? 0 : 450); continue; }
+        text += prompt; draw();
+        await sleep(reduce ? 0 : 600);
+        for (const ch of step.cmd) {
+          text += ch; draw();
+          if (!reduce) await sleep(55 + Math.random() * 90);
+        }
+        text += '\n'; draw();
+        await sleep(reduce ? 0 : 250);
+      }
+      text += prompt; draw();
+      if (reduce) return;
+      await sleep(6000);
+    }
+  }
+  run();
+</script>
+</body>
+</html>
