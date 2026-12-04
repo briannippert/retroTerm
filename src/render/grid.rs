@@ -12,6 +12,7 @@ use super::{Layout, SCENE_FORMAT};
 use std::time::Instant;
 
 use crate::menu::{DrawCmd, Ink, Metrics, Panel, Swatch};
+use crate::tabs::Bar;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -403,6 +404,64 @@ pub fn draw_overlay(
         }
     }
     swatches
+}
+
+/// Draw the tab bar in the top text row of `screen`, in the terminal font,
+/// styled like the menus: gray bar, black text, and the active tab cut out
+/// in the terminal's background color so it reads as the front tab.
+pub fn draw_tab_bar(
+    bar: &Bar,
+    active: usize,
+    raster: &mut FontRaster,
+    screen: &Layout,
+    out: &mut FrameCells,
+) {
+    const BAR: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
+    const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    const ACTIVE_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+    let (cw, ch) = (screen.cell_w, screen.cell_h);
+    let (x0, y0) = (screen.origin_x, screen.origin_y);
+    out.bg
+        .push(quad([x0, y0, screen.cols as f32 * cw, ch], BAR));
+
+    let segments = bar
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s, i == active))
+        .chain(bar.new_button.iter().map(|s| (s, false)));
+    for (seg, is_active) in segments {
+        let x = x0 + seg.col as f32 * cw;
+        let color = if is_active {
+            // Leave the divider cell gray so adjacent tabs stay distinct.
+            let w = seg.width.saturating_sub(1).max(1) as f32 * cw;
+            out.bg.push(quad([x, y0, w, ch], out.clear));
+            ACTIVE_TEXT
+        } else {
+            TEXT
+        };
+        for (k, c) in seg.text.chars().enumerate() {
+            if c == ' ' {
+                continue;
+            }
+            if let Some(g) = raster.glyph(
+                c,
+                Style {
+                    bold: is_active,
+                    italic: false,
+                },
+            ) {
+                let gx = x + k as f32 * cw;
+                out.fg.push(Instance {
+                    rect: [gx + g.offset[0], y0 + g.offset[1], g.size[0], g.size[1]],
+                    uv: g.uv,
+                    color,
+                    kind: 1.0,
+                });
+            }
+        }
+    }
 }
 
 fn quad(rect: [f32; 4], color: [f32; 4]) -> Instance {

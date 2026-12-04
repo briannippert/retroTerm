@@ -7,13 +7,14 @@ mod input;
 mod menu;
 mod render;
 mod session;
+mod tabs;
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use winit::event_loop::EventLoop;
 
-use crate::config::{Config, Phosphor};
+use crate::config::{Config, Phosphor, ShellConfig};
 use crate::session::UserEvent;
 
 const USAGE: &str = "\
@@ -33,6 +34,8 @@ OPTIONS:
 HOTKEYS:
     Ctrl+Shift+C / V       Copy / paste       Ctrl+Shift+P   Cycle phosphor
     Ctrl+Shift+E           Toggle effects     Ctrl+Shift+= / - / 0   Font size
+    Ctrl+Shift+T / W       New / close tab    Ctrl+PgUp/PgDn, Ctrl+Tab  Switch tab
+    Ctrl+Shift+1..9        Go to tab N
     Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
 ";
 
@@ -79,14 +82,16 @@ fn main() -> Result<()> {
     if no_effects {
         cfg.crt.enabled = false;
     }
-    if let Some((prog, prog_args)) = command {
-        cfg.shell.program = Some(prog);
-        cfg.shell.args = prog_args;
-    }
+    // `-e` runs in the first tab only; new tabs open the configured shell.
+    let first_command = command.map(|(prog, args)| ShellConfig {
+        program: Some(prog),
+        args,
+    });
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let mut app = app::App::new(
         cfg,
+        first_command,
         config_path.or_else(Config::default_path),
         event_loop.create_proxy(),
     );

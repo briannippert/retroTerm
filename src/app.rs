@@ -18,14 +18,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::config::{self, Config, CrtConfig};
+use crate::config::{self, Config, CrtConfig, ShellConfig};
 use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
 use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
 use crate::render::atlas::FontRaster;
 use crate::render::crt::CrtUniforms;
 use crate::render::grid::{self, CursorStyle, Palette};
 use crate::render::{Layout, OVERSCAN, Renderer, crt_map};
-use crate::session::{Session, TermSize, UserEvent};
+use crate::session::{Session, SessionOptions, TabId, TermSize, UserEvent};
+use crate::tabs::{self, Hit};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BLINK: Duration = Duration::from_millis(530);
@@ -85,16 +86,70 @@ fn window_icon() -> Option<winit::window::Icon> {
 
 pub struct App {
     cfg: Config,
+    /// `-e PROGRAM`: runs in the first tab instead of the shell.
+    first_command: Option<ShellConfig>,
     config_path: Option<std::path::PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
     state: Option<State>,
     pub error: Option<anyhow::Error>,
 }
 
+/// One shell in its own tab. All tabs share the window's grid size.
+struct Tab {
+    id: TabId,
+    session: Session,
+    /// Set by the shell (OSC 0/2); None shows the program name.
+    title: Option<String>,
+    default_title: String,
+    /// Bell rang while the tab was in the background.
+    bell: bool,
+}
+
+impl Tab {
+    fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.default_title)
+    }
+}
+
+/// Ctrl+Shift+1..9: the tab index for a digit key.
+fn tab_digit(code: KeyCode) -> Option<usize> {
+    const DIGITS: [KeyCode; 9] = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    DIGITS.iter().position(|&d| d == code)
+}
+
+/// Tab label for a shell config: the program's file name, or "shell".
+fn program_name(shell: &ShellConfig) -> String {
+    shell
+        .program
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "shell".into())
+}
+
 struct State {
     window: Arc<Window>,
     renderer: Renderer,
-    session: Session,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: TabId,
+    /// What new tabs run, and how much scrollback they keep.
+    shell: ShellConfig,
+    scrollback: usize,
+    proxy: EventLoopProxy<UserEvent>,
+    /// The whole text area; the tab bar takes its top row.
+    screen: Layout,
+    /// The terminal grid: `screen` minus the tab bar, when it's shown.
     layout: Layout,
     palette: Palette,
     crt: CrtConfig,
@@ -132,11 +187,13 @@ struct State {
 impl App {
     pub fn new(
         cfg: Config,
+        first_command: Option<ShellConfig>,
         config_path: Option<std::path::PathBuf>,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         App {
             cfg,
+            first_command,
             config_path,
             proxy,
             state: None,
@@ -180,25 +237,22 @@ impl App {
         let renderer = pollster::block_on(Renderer::new(window.clone(), raster))?;
         let (pw, ph) = renderer.size();
         let layout = Layout::new(pw, ph, renderer.raster.cell_w, renderer.raster.cell_h);
-        let session = Session::new(
-            &self.cfg,
-            TermSize {
-                columns: layout.cols,
-                lines: layout.rows,
-            },
-            (layout.cell_w, layout.cell_h),
-            self.proxy.clone(),
-        )?;
         let clipboard = arboard::Clipboard::new()
             .map_err(|e| log::warn!("clipboard unavailable: {e}"))
             .ok();
 
         let now = Instant::now();
         window.request_redraw();
-        Ok(State {
+        let mut st = State {
             window,
             renderer,
-            session,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 0,
+            shell: self.cfg.shell.clone(),
+            scrollback: self.cfg.scrollback.0,
+            proxy: self.proxy.clone(),
+            screen: layout,
             layout,
             palette: Palette::default(),
             crt: self.cfg.crt.clone(),
@@ -234,33 +288,199 @@ impl App {
                     .unwrap_or(2.5);
                 (now + Duration::from_secs_f32(delay), p.into())
             }),
-        })
+        };
+        let first = self
+            .first_command
+            .as_ref()
+            .unwrap_or(&self.cfg.shell)
+            .clone();
+        st.spawn_tab(&first, None)?;
+        Ok(st)
     }
 }
 
 impl State {
     fn relayout(&mut self) {
         let (w, h) = self.renderer.size();
-        let layout = Layout::new(
+        let screen = Layout::new(
             w,
             h,
             self.renderer.raster.cell_w,
             self.renderer.raster.cell_h,
         );
+        let mut layout = screen;
+        if self.show_tab_bar() && screen.rows > 1 {
+            layout.origin_y += screen.cell_h;
+            layout.rows -= 1;
+        }
         let grid_changed = (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.cell_w != self.layout.cell_w
             || layout.cell_h != self.layout.cell_h;
+        self.screen = screen;
         self.layout = layout;
         if grid_changed {
-            self.session.resize(
-                TermSize {
-                    columns: layout.cols,
-                    lines: layout.rows,
-                },
-                (layout.cell_w, layout.cell_h),
-            );
+            for tab in &self.tabs {
+                tab.session
+                    .resize(self.term_size(), (layout.cell_w, layout.cell_h));
+            }
         }
         self.damage();
+    }
+
+    fn term_size(&self) -> TermSize {
+        TermSize {
+            columns: self.layout.cols,
+            lines: self.layout.rows,
+        }
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    fn session(&self) -> &Session {
+        &self.tabs[self.active].session
+    }
+
+    fn show_tab_bar(&self) -> bool {
+        self.tabs.len() > 1
+    }
+
+    /// Start a shell in a new tab (at the end) and switch to it.
+    fn spawn_tab(&mut self, shell: &ShellConfig, cwd: Option<std::path::PathBuf>) -> Result<()> {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let session = Session::new(
+            id,
+            SessionOptions {
+                shell,
+                scrollback: self.scrollback,
+                working_directory: cwd,
+            },
+            self.term_size(),
+            (self.layout.cell_w, self.layout.cell_h),
+            self.proxy.clone(),
+        )?;
+        self.tabs.push(Tab {
+            id,
+            session,
+            title: None,
+            default_title: program_name(shell),
+            bell: false,
+        });
+        // The tab bar may have just appeared, shrinking every tab's grid.
+        self.relayout();
+        self.switch_tab(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    fn new_tab(&mut self) {
+        let cwd = self.session().cwd();
+        let shell = self.shell.clone();
+        if let Err(e) = self.spawn_tab(&shell, cwd) {
+            log::error!("new tab: {e:#}");
+            self.toast(format!("New tab failed: {e}"));
+        }
+    }
+
+    /// Close tab `i`, ending its shell. Closing the last tab quits.
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.begin_power_off();
+            return;
+        }
+        // Dropping the session hangs up its shell.
+        self.tabs.remove(i);
+        if i < self.active || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.tab_switched();
+        self.relayout();
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if i != self.active {
+            self.send_focus(false);
+            self.active = i;
+            self.send_focus(self.focused);
+        }
+        self.tab_switched();
+    }
+
+    /// Reset per-tab interaction state after the active tab changes.
+    fn tab_switched(&mut self) {
+        self.tabs[self.active].bell = false;
+        self.selecting = false;
+        self.held_button = None;
+        self.last_report_cell = None;
+        self.scroll_acc = 0.0;
+        self.update_window_title();
+        self.damage();
+    }
+
+    fn cycle_tab(&mut self, step: isize) {
+        let n = self.tabs.len() as isize;
+        self.switch_tab((self.active as isize + step).rem_euclid(n) as usize);
+    }
+
+    fn update_window_title(&self) {
+        let tab = &self.tabs[self.active];
+        match &tab.title {
+            Some(t) => self.window.set_title(t),
+            None if self.tabs.len() > 1 => self
+                .window
+                .set_title(&format!("retroTerm - {}", tab.default_title)),
+            None => self.window.set_title("retroTerm"),
+        }
+    }
+
+    /// Focus in/out report (CSI I / CSI O) for apps that asked for them.
+    fn send_focus(&self, focused: bool) {
+        let session = self.session();
+        if session.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
+            session.write(if focused {
+                &b"\x1b[I"[..]
+            } else {
+                &b"\x1b[O"[..]
+            });
+        }
+    }
+
+    fn tab_bar(&self) -> tabs::Bar {
+        let titles: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                if t.bell {
+                    format!("\u{266A}{}", t.title())
+                } else {
+                    t.title().to_string()
+                }
+            })
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        tabs::layout(&refs, self.screen.cols)
+    }
+
+    /// What the mouse is over in the tab bar, if it's over the bar.
+    fn tab_bar_hit(&self) -> Option<Hit> {
+        if !self.show_tab_bar() {
+            return None;
+        }
+        let (x, y) = self.mouse_tex_px();
+        let s = &self.screen;
+        if y < s.origin_y || y >= s.origin_y + s.cell_h || x < s.origin_x {
+            return None;
+        }
+        let col = ((x - s.origin_x) / s.cell_w) as usize;
+        if col >= s.cols {
+            return None;
+        }
+        self.tab_bar().hit(col)
     }
 
     fn set_font_px(&mut self, px: f32) {
@@ -304,7 +524,7 @@ impl State {
     // ------------------------------------------------------------ clipboard
 
     fn copy(&mut self) {
-        let text = self.session.term.lock().selection_to_string();
+        let text = self.session().term.lock().selection_to_string();
         if let (Some(text), Some(cb)) = (text.filter(|t| !t.is_empty()), self.clipboard.as_mut())
             && let Err(e) = cb.set_text(text)
         {
@@ -317,12 +537,12 @@ impl State {
             return;
         };
         let bracketed = self
-            .session
+            .session()
             .term
             .lock()
             .mode()
             .contains(TermMode::BRACKETED_PASTE);
-        self.session.write(encode_paste(&text, bracketed));
+        self.session().write(encode_paste(&text, bracketed));
     }
 
     // ------------------------------------------------------------ keyboard
@@ -389,6 +609,23 @@ impl State {
                 KeyCode::Equal | KeyCode::NumpadAdd => Some(Action::FontLarger),
                 KeyCode::Minus | KeyCode::NumpadSubtract => Some(Action::FontSmaller),
                 KeyCode::Digit0 => Some(Action::FontReset),
+                KeyCode::KeyT => Some(Action::NewTab),
+                KeyCode::KeyW => Some(Action::CloseTab),
+                _ => tab_digit(code).map(Action::SelectTab),
+            };
+            if let Some(action) = action {
+                self.perform(action);
+                return;
+            }
+        }
+
+        // Tab switching. With one tab these keys go to the application.
+        if self.show_tab_bar() && m.control_key() && !m.alt_key() {
+            let action = match &ev.logical_key {
+                Key::Named(NamedKey::PageDown) if !m.shift_key() => Some(Action::NextTab),
+                Key::Named(NamedKey::PageUp) if !m.shift_key() => Some(Action::PrevTab),
+                Key::Named(NamedKey::Tab) if m.shift_key() => Some(Action::PrevTab),
+                Key::Named(NamedKey::Tab) => Some(Action::NextTab),
                 _ => None,
             };
             if let Some(action) = action {
@@ -404,7 +641,7 @@ impl State {
             }
             if m.shift_key() && !m.control_key() && !m.alt_key() {
                 let alt_screen = self
-                    .session
+                    .session()
                     .term
                     .lock()
                     .mode()
@@ -417,7 +654,7 @@ impl State {
                     _ => None,
                 };
                 if let (Some(scroll), false) = (scroll, alt_screen) {
-                    self.session.term.lock().scroll_display(scroll);
+                    self.session().term.lock().scroll_display(scroll);
                     self.damage();
                     return;
                 }
@@ -425,7 +662,7 @@ impl State {
         }
 
         let bytes = {
-            let term = self.session.term.lock();
+            let term = self.session().term.lock();
             let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
             encode_key(
                 &ev.logical_key,
@@ -436,12 +673,12 @@ impl State {
         };
         if let Some(bytes) = bytes {
             {
-                let mut term = self.session.term.lock();
+                let mut term = self.session().term.lock();
                 term.scroll_display(Scroll::Bottom);
                 term.selection = None;
             }
             self.blink_epoch = Instant::now();
-            self.session.write(bytes);
+            self.session().write(bytes);
         }
     }
 
@@ -450,7 +687,7 @@ impl State {
             Action::Copy => self.copy(),
             Action::Paste => self.paste(),
             Action::SelectAll => {
-                let mut term = self.session.term.lock();
+                let mut term = self.session().term.lock();
                 let (top, bottom) = (term.topmost_line(), term.bottommost_line());
                 let last = term.last_column();
                 let mut sel = Selection::new(
@@ -462,7 +699,7 @@ impl State {
                 term.selection = Some(sel);
             }
             Action::ClearScrollback => {
-                let mut term = self.session.term.lock();
+                let mut term = self.session().term.lock();
                 term.scroll_display(Scroll::Bottom);
                 term.grid_mut().clear_history();
                 term.selection = None;
@@ -493,6 +730,11 @@ impl State {
             }
             Action::SetParam(param, v) => param.set(&mut self.crt, v),
             Action::Preset(p) => self.crt = p.apply(&self.crt),
+            Action::NewTab => self.new_tab(),
+            Action::CloseTab => self.close_tab(self.active),
+            Action::NextTab => self.cycle_tab(1),
+            Action::PrevTab => self.cycle_tab(-1),
+            Action::SelectTab(i) => self.switch_tab(i),
             Action::NewWindow => self.new_window(),
             Action::SaveSettings => self.save_settings(),
             Action::About => {
@@ -589,7 +831,7 @@ impl State {
 
     fn menu_metrics(&self) -> Metrics {
         let (cell_w, cell_h, _) = self.renderer.raster.metrics(self.menu_px());
-        let l = &self.layout;
+        let l = &self.screen;
         Metrics {
             cell_w,
             cell_h,
@@ -604,7 +846,7 @@ impl State {
 
     fn menu_ctx(&self) -> MenuContext {
         let has_selection = self
-            .session
+            .session()
             .term
             .lock()
             .selection
@@ -627,7 +869,7 @@ impl State {
     /// Keyboard open: anchor at the text cursor, first item highlighted.
     fn open_menu_at_cursor(&mut self) {
         let (col, row) = {
-            let term = self.session.term.lock();
+            let term = self.session().term.lock();
             let p = term.grid().cursor.point;
             let row = p.line.0 + term.grid().display_offset() as i32;
             (p.column.0, row.max(0) as usize)
@@ -710,7 +952,7 @@ impl State {
     /// Terminal grid point under the mouse (accounts for scrollback).
     fn mouse_point(&self) -> (Point, Side) {
         let (col, row, right) = self.mouse_cell();
-        let offset = self.session.term.lock().grid().display_offset();
+        let offset = self.session().term.lock().grid().display_offset();
         let point = viewport_to_point(offset, Point::new(row, Column(col)));
         (point, if right { Side::Right } else { Side::Left })
     }
@@ -720,7 +962,7 @@ impl State {
     fn reporting_mouse(&self) -> bool {
         !self.mods.shift_key()
             && self
-                .session
+                .session()
                 .term
                 .lock()
                 .mode()
@@ -730,7 +972,7 @@ impl State {
     fn report_mouse(&self, button: u8, pressed: bool, motion: bool) {
         let (col, row, _) = self.mouse_cell();
         let sgr = self
-            .session
+            .session()
             .term
             .lock()
             .mode()
@@ -744,7 +986,7 @@ impl State {
             Mods::from(self.mods),
             sgr,
         ) {
-            self.session.write(bytes);
+            self.session().write(bytes);
         }
     }
 
@@ -766,6 +1008,22 @@ impl State {
         }
         if self.swallow_release && !pressed {
             self.swallow_release = false;
+            return;
+        }
+
+        if pressed && let Some(hit) = self.tab_bar_hit() {
+            match (button, hit) {
+                (MouseButton::Left, Hit::Tab(i)) => self.switch_tab(i),
+                (MouseButton::Middle, Hit::Tab(i)) => self.close_tab(i),
+                (MouseButton::Left, Hit::New) => self.new_tab(),
+                (MouseButton::Right, _) => {
+                    let at = self.mouse_tex_px();
+                    self.open_menu_at(at);
+                    return;
+                }
+                _ => {}
+            }
+            self.swallow_release = true;
             return;
         }
 
@@ -794,13 +1052,13 @@ impl State {
                     _ => SelectionType::Simple,
                 };
                 let (point, side) = self.mouse_point();
-                self.session.term.lock().selection = Some(Selection::new(ty, point, side));
+                self.session().term.lock().selection = Some(Selection::new(ty, point, side));
                 self.selecting = true;
                 self.damage();
             }
             (MouseButton::Left, ElementState::Released) => {
                 self.selecting = false;
-                let mut term = self.session.term.lock();
+                let mut term = self.session().term.lock();
                 if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
                     term.selection = None;
                 }
@@ -838,7 +1096,7 @@ impl State {
             return;
         }
         if self.held_button.is_some() || self.reporting_mouse() {
-            let mode = *self.session.term.lock().mode();
+            let mode = *self.session().term.lock().mode();
             let (c, r, _) = self.mouse_cell();
             let cell = (c, r);
             if self.last_report_cell == Some(cell) {
@@ -859,7 +1117,7 @@ impl State {
         }
         if self.selecting {
             let (point, side) = self.mouse_point();
-            if let Some(sel) = self.session.term.lock().selection.as_mut() {
+            if let Some(sel) = self.session().term.lock().selection.as_mut() {
                 sel.update(point, side);
             }
             self.damage();
@@ -907,7 +1165,7 @@ impl State {
             return;
         }
 
-        let mut term = self.session.term.lock();
+        let mut term = self.session().term.lock();
         let mode = *term.mode();
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             let app = mode.contains(TermMode::APP_CURSOR);
@@ -919,7 +1177,7 @@ impl State {
             };
             drop(term);
             let bytes: Vec<u8> = seq.repeat(whole.unsigned_abs() as usize);
-            self.session.write(bytes);
+            self.session().write(bytes);
         } else {
             term.scroll_display(Scroll::Delta(whole));
             drop(term);
@@ -929,12 +1187,28 @@ impl State {
 
     // ------------------------------------------------------------ terminal events
 
-    fn on_term_event(&mut self, ev: TermEvent) {
+    fn on_term_event(&mut self, id: TabId, ev: TermEvent) {
+        // Events from a tab that was just closed are stale.
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let active = i == self.active;
+        let session = &self.tabs[i].session;
         match ev {
-            TermEvent::Wakeup => self.damage(),
-            TermEvent::Title(t) => self.window.set_title(&t),
-            TermEvent::ResetTitle => self.window.set_title("retroTerm"),
-            TermEvent::PtyWrite(s) => self.session.write(s.into_bytes()),
+            TermEvent::Wakeup => {
+                if active {
+                    self.damage();
+                }
+            }
+            TermEvent::Title(t) => {
+                self.tabs[i].title = Some(t);
+                self.title_changed(active);
+            }
+            TermEvent::ResetTitle => {
+                self.tabs[i].title = None;
+                self.title_changed(active);
+            }
+            TermEvent::PtyWrite(s) => session.write(s.into_bytes()),
             TermEvent::ClipboardStore(_, text) => {
                 if let Some(cb) = self.clipboard.as_mut() {
                     let _ = cb.set_text(text);
@@ -946,29 +1220,52 @@ impl State {
                     .as_mut()
                     .and_then(|cb| cb.get_text().ok())
                     .unwrap_or_default();
-                self.session.write(fmt(&text).into_bytes());
+                self.tabs[i].session.write(fmt(&text).into_bytes());
             }
             TermEvent::ColorRequest(index, fmt) => {
                 let rgb = {
-                    let term = self.session.term.lock();
+                    let term = session.term.lock();
                     self.palette.get(term.colors(), index)
                 };
-                self.session.write(fmt(rgb).into_bytes());
+                session.write(fmt(rgb).into_bytes());
             }
             TermEvent::TextAreaSizeRequest(fmt) => {
-                let size = TermSize {
-                    columns: self.layout.cols,
-                    lines: self.layout.rows,
-                }
-                .window_size(self.layout.cell_w, self.layout.cell_h);
-                self.session.write(fmt(size).into_bytes());
+                let size = self
+                    .term_size()
+                    .window_size(self.layout.cell_w, self.layout.cell_h);
+                session.write(fmt(size).into_bytes());
             }
             TermEvent::Bell => {
-                self.bell_at = Some(Instant::now());
-                self.window.request_redraw();
+                if active {
+                    self.bell_at = Some(Instant::now());
+                    self.window.request_redraw();
+                } else {
+                    // Flag it in the tab bar instead of flashing the screen.
+                    self.tabs[i].bell = true;
+                    self.damage();
+                }
             }
-            TermEvent::Exit | TermEvent::ChildExit(_) => self.begin_power_off(),
-            TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => self.damage(),
+            TermEvent::Exit | TermEvent::ChildExit(_) => {
+                if self.tabs.len() == 1 {
+                    self.begin_power_off();
+                } else {
+                    self.close_tab(i);
+                }
+            }
+            TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {
+                if active {
+                    self.damage();
+                }
+            }
+        }
+    }
+
+    fn title_changed(&mut self, active: bool) {
+        if active {
+            self.update_window_title();
+        }
+        if self.show_tab_bar() {
+            self.damage();
         }
     }
 
@@ -995,8 +1292,8 @@ impl State {
         };
 
         let blink_on = ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2);
-        let cells = {
-            let term = self.session.term.lock();
+        let mut cells = {
+            let term = self.tabs[self.active].session.term.lock();
             grid::build(
                 &term,
                 &mut self.renderer.raster,
@@ -1008,7 +1305,16 @@ impl State {
                 },
             )
         };
-        let mut cells = cells;
+        if self.show_tab_bar() {
+            let bar = self.tab_bar();
+            grid::draw_tab_bar(
+                &bar,
+                self.active,
+                &mut self.renderer.raster,
+                &self.screen,
+                &mut cells,
+            );
+        }
         if self.toast.as_ref().is_some_and(|t| now >= t.until) {
             self.toast = None;
         }
@@ -1113,9 +1419,9 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
         if let Some(st) = self.state.as_mut() {
-            let UserEvent::Term(ev) = event;
-            log::debug!("term event: {ev:?}");
-            st.on_term_event(ev);
+            let UserEvent::Term(id, ev) = event;
+            log::debug!("term event (tab {id}): {ev:?}");
+            st.on_term_event(id, ev);
         }
     }
 
@@ -1142,16 +1448,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => st.mods = m.state(),
             WindowEvent::Focused(f) => {
                 st.focused = f;
-                if st
-                    .session
-                    .term
-                    .lock()
-                    .mode()
-                    .contains(TermMode::FOCUS_IN_OUT)
-                {
-                    st.session
-                        .write(if f { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
-                }
+                st.send_focus(f);
                 if !f {
                     st.held_button = None;
                 }

@@ -65,6 +65,13 @@ The icon source is `packaging/retroterm.svg`. After editing it, regenerate the P
 | Ctrl+Shift+= / - / 0 | Font size up / down / reset |
 | Shift+PgUp / PgDn / Home / End | Scrollback |
 | F11 | Fullscreen |
+| Ctrl+Shift+T / W | New tab / close tab |
+| Ctrl+PgDn / PgUp, Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Shift+1 … 9 | Go to tab 1–9 |
+
+## Tabs
+
+When more than one tab is open, the top row becomes a tab bar. Click a tab to switch to it, middle-click a tab to close it, or click `[+]` to open a new one. New Tab and Close Tab are also in the right-click menu. A tab's label is the title its shell sets, and a ♪ marks a tab whose bell rang in the background. On Linux, a new tab starts in the current tab's directory. `-e PROGRAM` runs only in the first tab; later tabs open your shell. Closing the last tab, or exiting its shell, closes the window.
 
 
 ## Screenshots for debugging
