@@ -1,0 +1,89 @@
+mod app;
+mod config;
+mod input;
+mod render;
+mod session;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use winit::event_loop::EventLoop;
+
+use crate::config::{Config, Phosphor};
+use crate::session::UserEvent;
+
+const USAGE: &str = "\
+retroterm - a CRT terminal emulator
+
+USAGE:
+    retroterm [OPTIONS] [-e PROGRAM [ARGS...]]
+
+OPTIONS:
+    -c, --config PATH      Config file (default: ~/.config/retroterm/config.toml)
+    -p, --phosphor NAME    green | amber | white | color
+        --no-effects       Start with CRT effects disabled
+    -e, --command PROG...  Run PROG (and remaining args) instead of the shell
+    -h, --help             Show this help
+
+HOTKEYS:
+    Ctrl+Shift+C / V       Copy / paste       Ctrl+Shift+P   Cycle phosphor
+    Ctrl+Shift+E           Toggle effects     Ctrl+Shift+= / - / 0   Font size
+    Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
+";
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+
+    let mut args = std::env::args().skip(1);
+    let mut config_path: Option<PathBuf> = None;
+    let mut phosphor: Option<Phosphor> = None;
+    let mut no_effects = false;
+    let mut command: Option<(String, Vec<String>)> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            "-c" | "--config" => {
+                config_path = Some(args.next().context("--config needs a path")?.into())
+            }
+            "-p" | "--phosphor" => {
+                let name = args.next().context("--phosphor needs a value")?;
+                phosphor = Some(match name.as_str() {
+                    "green" => Phosphor::Green,
+                    "amber" => Phosphor::Amber,
+                    "white" => Phosphor::White,
+                    "color" | "colour" => Phosphor::Color,
+                    other => bail!("unknown phosphor '{other}'"),
+                });
+            }
+            "--no-effects" => no_effects = true,
+            "-e" | "--command" => {
+                let prog = args.next().context("-e needs a program")?;
+                command = Some((prog, args.by_ref().collect()));
+            }
+            other => bail!("unknown argument '{other}'\n\n{USAGE}"),
+        }
+    }
+
+    let mut cfg = Config::load(config_path.as_deref())?;
+    if let Some(p) = phosphor {
+        cfg.crt.phosphor = p;
+    }
+    if no_effects {
+        cfg.crt.enabled = false;
+    }
+    if let Some((prog, prog_args)) = command {
+        cfg.shell.program = Some(prog);
+        cfg.shell.args = prog_args;
+    }
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let mut app = app::App::new(cfg, event_loop.create_proxy());
+    event_loop.run_app(&mut app)?;
+    match app.error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

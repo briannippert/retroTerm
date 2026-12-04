@@ -1,0 +1,457 @@
+//! Turns terminal cells into instanced quads and draws them offscreen.
+
+use alacritty_terminal::event::EventListener;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Term, point_to_viewport};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use bytemuck::{Pod, Zeroable};
+
+use super::atlas::{ATLAS_SIZE, FontRaster};
+use super::{Layout, SCENE_FORMAT};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Instance {
+    pub rect: [f32; 4],
+    pub uv: [f32; 4],
+    pub color: [f32; 4],
+    pub kind: f32,
+}
+
+// ---------------------------------------------------------------- palette
+
+/// Classic IBM VGA 16-colour palette plus the xterm 256 cube.
+pub struct Palette([Rgb; 269]);
+
+impl Default for Palette {
+    fn default() -> Self {
+        const VGA: [u32; 16] = [
+            0x000000, 0xAA0000, 0x00AA00, 0xAA5500, 0x0000AA, 0xAA00AA, 0x00AAAA, 0xAAAAAA,
+            0x555555, 0xFF5555, 0x55FF55, 0xFFFF55, 0x5555FF, 0xFF55FF, 0x55FFFF, 0xFFFFFF,
+        ];
+        let rgb = |v: u32| Rgb {
+            r: (v >> 16) as u8,
+            g: (v >> 8) as u8,
+            b: v as u8,
+        };
+        let mut p = [Rgb { r: 0, g: 0, b: 0 }; 269];
+        for (i, v) in VGA.iter().enumerate() {
+            p[i] = rgb(*v);
+        }
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        for i in 0..216 {
+            p[16 + i] = Rgb {
+                r: LEVELS[i / 36],
+                g: LEVELS[(i / 6) % 6],
+                b: LEVELS[i % 6],
+            };
+        }
+        for i in 0..24 {
+            let v = 8 + 10 * i as u8;
+            p[232 + i] = Rgb { r: v, g: v, b: v };
+        }
+        p[NamedColor::Foreground as usize] = rgb(0xC8C8C8);
+        p[NamedColor::Background as usize] = rgb(0x000000);
+        p[NamedColor::Cursor as usize] = rgb(0xE0E0E0);
+        for i in 0..8 {
+            let c = p[i];
+            p[NamedColor::DimBlack as usize + i] = dim(c);
+        }
+        p[NamedColor::BrightForeground as usize] = rgb(0xFFFFFF);
+        p[NamedColor::DimForeground as usize] = dim(p[NamedColor::Foreground as usize]);
+        Palette(p)
+    }
+}
+
+fn dim(c: Rgb) -> Rgb {
+    Rgb {
+        r: (c.r as u32 * 2 / 3) as u8,
+        g: (c.g as u32 * 2 / 3) as u8,
+        b: (c.b as u32 * 2 / 3) as u8,
+    }
+}
+
+impl Palette {
+    /// Colour at `index`, honouring OSC overrides held by the terminal.
+    pub fn get(&self, colors: &Colors, index: usize) -> Rgb {
+        colors[index].unwrap_or(self.0[index])
+    }
+
+    fn resolve(&self, colors: &Colors, color: Color, flags: Flags) -> Rgb {
+        match color {
+            Color::Spec(rgb) => {
+                if flags.contains(Flags::DIM) {
+                    dim(rgb)
+                } else {
+                    rgb
+                }
+            }
+            Color::Named(mut n) => {
+                if flags.contains(Flags::DIM) {
+                    n = n.to_dim();
+                } else if flags.contains(Flags::BOLD) {
+                    n = n.to_bright();
+                }
+                self.get(colors, n as usize)
+            }
+            Color::Indexed(mut i) => {
+                if flags.contains(Flags::BOLD) && i < 8 {
+                    i += 8;
+                }
+                let c = self.get(colors, i as usize);
+                if flags.contains(Flags::DIM) {
+                    dim(c)
+                } else {
+                    c
+                }
+            }
+        }
+    }
+}
+
+pub fn to_f32(c: Rgb) -> [f32; 4] {
+    [
+        c.r as f32 / 255.0,
+        c.g as f32 / 255.0,
+        c.b as f32 / 255.0,
+        1.0,
+    ]
+}
+
+// ---------------------------------------------------------------- building
+
+pub struct FrameCells {
+    pub bg: Vec<Instance>,
+    pub fg: Vec<Instance>,
+    pub clear: [f32; 4],
+}
+
+pub struct CursorStyle {
+    pub visible: bool,
+    pub focused: bool,
+}
+
+pub fn build<T: EventListener>(
+    term: &Term<T>,
+    raster: &mut FontRaster,
+    palette: &Palette,
+    layout: &Layout,
+    cursor: CursorStyle,
+) -> FrameCells {
+    let content = term.renderable_content();
+    let colors = content.colors;
+    let default_bg = palette.get(colors, NamedColor::Background as usize);
+    let (cw, ch) = (layout.cell_w, layout.cell_h);
+    let mut out = FrameCells {
+        bg: Vec::with_capacity(256),
+        fg: Vec::with_capacity(layout.cols * layout.rows),
+        clear: to_f32(default_bg),
+    };
+
+    let cursor_vp = point_to_viewport(content.display_offset, content.cursor.point);
+    let cursor_shape = content.cursor.shape;
+    let selection = content.selection;
+
+    for indexed in content.display_iter {
+        let cell = indexed.cell;
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let Some(vp) = point_to_viewport(content.display_offset, indexed.point) else {
+            continue;
+        };
+        let x = layout.origin_x + vp.column.0 as f32 * cw;
+        let y = layout.origin_y + vp.line as f32 * ch;
+        let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+            cw * 2.0
+        } else {
+            cw
+        };
+
+        let mut fg = palette.resolve(colors, cell.fg, cell.flags);
+        let mut bg = palette.resolve(colors, cell.bg, cell.flags & !(Flags::BOLD | Flags::DIM));
+        if cell.flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if selection.is_some_and(|s| s.contains(indexed.point)) {
+            std::mem::swap(&mut fg, &mut bg);
+            if fg == bg {
+                fg = default_bg;
+                bg = palette.get(colors, NamedColor::Foreground as usize);
+            }
+        }
+        if cell.flags.contains(Flags::HIDDEN) {
+            fg = bg;
+        }
+
+        let is_cursor = cursor.visible
+            && cursor_shape != CursorShape::Hidden
+            && cursor_vp.is_some_and(|c| c.line == vp.line && c.column == vp.column);
+        let cursor_color = colors[NamedColor::Cursor as usize].unwrap_or(fg);
+
+        if is_cursor && cursor.focused && cursor_shape == CursorShape::Block {
+            bg = cursor_color;
+            fg = default_bg;
+        }
+
+        if bg != default_bg {
+            out.bg.push(quad([x, y, width, ch], to_f32(bg)));
+        }
+
+        if is_cursor {
+            let c = to_f32(cursor_color);
+            let t = (ch / 12.0).round().max(1.0);
+            match (cursor.focused, cursor_shape) {
+                (true, CursorShape::Block) => {}
+                (true, CursorShape::Underline) => {
+                    out.bg.push(quad([x, y + ch - 2.0 * t, width, 2.0 * t], c))
+                }
+                (true, CursorShape::Beam) => out.bg.push(quad([x, y, 2.0 * t, ch], c)),
+                _ => {
+                    // Hollow block (unfocused or HollowBlock shape).
+                    out.bg.push(quad([x, y, width, t], c));
+                    out.bg.push(quad([x, y + ch - t, width, t], c));
+                    out.bg.push(quad([x, y, t, ch], c));
+                    out.bg.push(quad([x + width - t, y, t, ch], c));
+                }
+            }
+        }
+
+        let fgc = to_f32(fg);
+        if cell.c != ' '
+            && cell.c != '\t'
+            && !cell.flags.contains(Flags::HIDDEN)
+            && let Some(g) = raster.glyph(cell.c, cell.flags.contains(Flags::BOLD))
+        {
+            out.fg.push(Instance {
+                rect: [x + g.offset[0], y + g.offset[1], g.size[0], g.size[1]],
+                uv: g.uv,
+                color: fgc,
+                kind: 1.0,
+            });
+        }
+
+        let line_h = (ch / 16.0).round().max(1.0);
+        if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+            out.fg
+                .push(quad([x, y + ch - 2.0 * line_h, width, line_h], fgc));
+        }
+        if cell.flags.contains(Flags::STRIKEOUT) {
+            out.fg
+                .push(quad([x, y + (ch / 2.0).round(), width, line_h], fgc));
+        }
+    }
+    out
+}
+
+fn quad(rect: [f32; 4], color: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        uv: [0.0; 4],
+        color,
+        kind: 0.0,
+    }
+}
+
+// ---------------------------------------------------------------- GPU
+
+pub struct GridPipeline {
+    pipeline: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    atlas: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+    capacity: usize,
+}
+
+impl GridPipeline {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("grid"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/grid.wgsl").into()),
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grid globals"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glyph atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_view = atlas.create_view(&Default::default());
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("grid bgl"),
+            entries: &[
+                super::uniform_entry(0, wgpu::ShaderStages::VERTEX),
+                super::texture_entry(1, false),
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grid bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grid layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let attrs =
+            wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grid pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let capacity = 4096;
+        let instances = Self::make_buffer(device, capacity);
+        GridPipeline {
+            pipeline,
+            globals,
+            atlas,
+            bind_group,
+            instances,
+            capacity,
+        }
+    }
+
+    fn make_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grid instances"),
+            size: (capacity * std::mem::size_of::<Instance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn upload_atlas(&self, queue: &wgpu::Queue, raster: &mut FontRaster) {
+        if !raster.dirty {
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &raster.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_SIZE),
+                rows_per_image: Some(ATLAS_SIZE),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        raster.dirty = false;
+    }
+
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        cells: &FrameCells,
+    ) {
+        let total = cells.bg.len() + cells.fg.len();
+        if total > self.capacity {
+            self.capacity = total.next_power_of_two();
+            self.instances = Self::make_buffer(device, self.capacity);
+        }
+        queue.write_buffer(
+            &self.globals,
+            0,
+            bytemuck::cast_slice(&[size.0 as f32, size.1 as f32, 0.0, 0.0]),
+        );
+        if !cells.bg.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&cells.bg));
+        }
+        if !cells.fg.is_empty() {
+            let off = (cells.bg.len() * std::mem::size_of::<Instance>()) as u64;
+            queue.write_buffer(&self.instances, off, bytemuck::cast_slice(&cells.fg));
+        }
+        let [r, g, b, _] = cells.clear;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("grid pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: r as f64,
+                        g: g as f64,
+                        b: b as f64,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if total > 0 {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.instances.slice(..));
+            pass.draw(0..4, 0..total as u32);
+        }
+    }
+}

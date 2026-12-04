@@ -1,0 +1,38 @@
+# retroTerm config — copy to ~/.config/retroterm/config.toml
+# Every field is optional; omitted values use the defaults shown here.
+
+scrollback = 10000
+
+[font]
+# path = "/usr/share/fonts/pc/Px_IBM_VGA8.ttf"           # primary (pixel fonts look best)
+# fallback = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"  # for missing glyphs
+size = 32            # px before HiDPI scaling; multiples of 16 keep 8x16 VGA fonts crisp
+
+[window]
+columns = 100
+rows = 30
+
+[shell]
+# program = "/bin/zsh"
+# args = ["-l"]
+
+[crt]
+phosphor = "green"   # green | amber | white | color
+enabled = true       # master switch (Ctrl+Shift+E toggles at runtime)
+animate = true       # flicker/noise/hum need continuous redraw; false saves battery
+power_on = true      # power-on / power-off tube animation
+curvature = 0.035    # barrel distortion of the text (higher = more lean near corners)
+tube_curvature = 0.12  # bulge of the glass outline/bezel
+scanlines = 0.45     # 0..1 darkness of scanline gaps
+scanline_period = 0  # px; 0 = cell height / 8 (one per font pixel row at 2x)
+mask = 0.20          # aperture-grille RGB stripes
+bloom = 0.55         # glow strength
+bloom_spread = 1.6   # glow radius
+persistence = 0.07   # phosphor afterglow time constant, seconds (0 = off)
+chromatic = 1.2      # RGB convergence error at the edges, px
+vignette = 0.35
+flicker = 0.025
+noise = 0.035
+hum_bar = 0.05       # slow rolling brightness band
+glass = 0.05         # reflection highlight on the glass
+brightness = 1.2
