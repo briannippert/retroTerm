@@ -40,12 +40,20 @@ pub struct Layout {
 
 const MARGIN_X: f32 = 0.035;
 const MARGIN_Y: f32 = 0.045;
+/// Fullscreen has no bezel, so the text only keeps a sliver of margin.
+const FULLSCREEN_MARGIN: f32 = 0.012;
 
 impl Layout {
-    pub fn new(width: u32, height: u32, cell_w: f32, cell_h: f32) -> Self {
+    /// `fullscreen` lets the text run nearly to the screen edges.
+    pub fn new(width: u32, height: u32, cell_w: f32, cell_h: f32, fullscreen: bool) -> Self {
         let (w, h) = (width as f32, height as f32);
-        let avail_w = w * (1.0 - 2.0 * MARGIN_X);
-        let avail_h = h * (1.0 - 2.0 * MARGIN_Y);
+        let (mx, my) = if fullscreen {
+            (FULLSCREEN_MARGIN, FULLSCREEN_MARGIN)
+        } else {
+            (MARGIN_X, MARGIN_Y)
+        };
+        let avail_w = w * (1.0 - 2.0 * mx);
+        let avail_h = h * (1.0 - 2.0 * my);
         let cols = ((avail_w / cell_w).floor() as usize).max(2);
         let rows = ((avail_h / cell_h).floor() as usize).max(1);
         Layout {
@@ -376,8 +384,12 @@ mod tests {
     fn layout_fits_requested_grid() {
         let (cw, ch) = (16.0, 32.0);
         let (w, h) = Layout::window_size_for(100, 30, cw, ch);
-        let l = Layout::new(w, h, cw, ch);
+        let l = Layout::new(w, h, cw, ch, false);
         assert_eq!((l.cols, l.rows), (100, 30));
+        // Fullscreen uses more of the same area.
+        let f = Layout::new(w, h, cw, ch, true);
+        assert!(f.cols > l.cols && f.rows >= l.rows);
+        assert!(f.origin_x >= 0.0 && f.origin_x < l.origin_x);
         assert!(l.origin_x >= 0.0 && l.origin_y >= 0.0);
         let (c, r, _) = l.cell_at(l.origin_x + cw * 3.2, l.origin_y + ch * 5.5);
         assert_eq!((c, r), (3, 5));

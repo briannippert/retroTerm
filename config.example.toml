@@ -16,8 +16,17 @@ rows = 30
 # program = "/bin/zsh"
 # args = ["-l"]
 
+[sound]
+enabled = true       # power on/off, bell and degauss sounds (synthesized, no files)
+volume = 0.5         # 0..1; the Sound menu offers 0.25 / 0.5 / 1.0
+key_clicks = false   # a mechanical click for every key typed
+
+[screensaver]
+kind = "starfield"   # off | starfield | rain | bounce | blank
+minutes = 10         # idle minutes (no keyboard/mouse input) before it starts
+
 [crt]
-phosphor = "green"   # green | amber | white | color
+phosphor = "green"   # green | amber | white | custom | color
 enabled = true       # master switch (Ctrl+Shift+E toggles at runtime)
 animate = true       # flicker/noise/hum need continuous redraw; false saves battery
 power_on = true      # power-on / power-off tube animation
@@ -36,3 +45,14 @@ noise = 0.035
 hum_bar = 0.05       # slow rolling brightness band
 glass = 0.05         # reflection highlight on the glass
 brightness = 1.2
+custom_hue = 190     # degrees, for phosphor = "custom"
+custom_saturation = 0.75
+burn_in = 0          # 0..1; how visibly long-static text burns in (0 = off)
+
+# Saved looks (Presets → Save current look) appear as:
+# [[look]]
+# name = "My look 1"
+# phosphor = "custom"
+# custom_hue = 300
+# scanlines = 0.8
+# ...any other [crt] look setting

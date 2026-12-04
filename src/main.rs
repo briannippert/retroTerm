@@ -2,11 +2,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod burn;
 mod config;
 mod input;
 mod menu;
 mod render;
+mod saver;
+mod search;
 mod session;
+mod sound;
 mod tabs;
 
 use std::path::PathBuf;
@@ -26,7 +30,7 @@ USAGE:
 OPTIONS:
     -c, --config PATH      Config file (default: retroterm/config.toml in
                            ~/.config, ~/Library/Application Support or %APPDATA%)
-    -p, --phosphor NAME    green | amber | white | color
+    -p, --phosphor NAME    green | amber | white | custom | color
         --no-effects       Start with CRT effects disabled
     -e, --command PROG...  Run PROG (and remaining args) instead of the shell
     -h, --help             Show this help
@@ -37,6 +41,8 @@ HOTKEYS:
     Ctrl+Shift+T / W       New / close tab    Ctrl+PgUp/PgDn, Ctrl+Tab  Switch tab
     Ctrl+Shift+1..9        Go to tab N
     Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
+    Ctrl+Shift+F           Find in scrollback Ctrl+click     Open link
+    Ctrl+Shift+D           Degauss
 ";
 
 fn main() -> Result<()> {
@@ -58,13 +64,10 @@ fn main() -> Result<()> {
             }
             "-p" | "--phosphor" => {
                 let name = args.next().context("--phosphor needs a value")?;
-                phosphor = Some(match name.as_str() {
-                    "green" => Phosphor::Green,
-                    "amber" => Phosphor::Amber,
-                    "white" => Phosphor::White,
-                    "color" => Phosphor::Color,
-                    other => bail!("unknown phosphor '{other}'"),
-                });
+                phosphor = Some(
+                    Phosphor::from_name(&name)
+                        .with_context(|| format!("unknown phosphor '{name}'"))?,
+                );
             }
             "--no-effects" => no_effects = true,
             "-e" | "--command" => {

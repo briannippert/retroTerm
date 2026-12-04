@@ -6,7 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use crate::config::{CrtConfig, Param, Phosphor, Preset};
+use crate::config::{
+    CrtConfig, Look, Param, Phosphor, Preset, SaverKind, ScreensaverConfig, SoundConfig,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -35,7 +37,31 @@ pub enum Action {
     About,
     CloseMenu,
     Quit,
+    Find,
+    OpenLink,
+    CopyLink,
+    ToggleSound,
+    ToggleKeyClicks,
+    SetVolume(f32),
+    TestSound,
+    Degauss,
+    /// Apply saved look N.
+    Look(usize),
+    SaveLook,
+    DeleteLook,
+    Saver(SaverKind),
+    SaverMinutes(u32),
+    SaverPreview,
 }
+
+/// Idle times offered in the Screen saver menu, minutes.
+pub const SAVER_MINUTES: [u32; 5] = [1, 5, 10, 30, 60];
+
+/// The most looks the Presets menu keeps.
+pub const MAX_LOOKS: usize = 9;
+
+/// Volume steps offered in the Sound menu.
+pub const VOLUMES: [(&str, f32); 3] = [("Quiet", 0.25), ("Medium", 0.5), ("Loud", 1.0)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelId {
@@ -44,6 +70,8 @@ pub enum PanelId {
     Effects,
     Presets,
     View,
+    Sound,
+    Saver,
     About,
     Toast,
 }
@@ -109,6 +137,11 @@ pub struct MenuContext {
     pub can_paste: bool,
     pub fullscreen: bool,
     pub crt: CrtConfig,
+    /// The menu was opened on a link: offer Open / Copy link.
+    pub link: Option<String>,
+    pub sound: SoundConfig,
+    pub screensaver: ScreensaverConfig,
+    pub looks: Vec<Look>,
 }
 
 fn action(label: &str, hint: &'static str, action: Action) -> Item {
@@ -181,68 +214,89 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
     match id {
         PanelId::Root => (
             "retroTerm".into(),
-            vec![
-                with_enabled(
-                    action("Copy", "Ctrl+Shift+C", Action::Copy),
-                    ctx.has_selection,
-                ),
-                with_enabled(
-                    action("Paste", "Ctrl+Shift+V", Action::Paste),
-                    ctx.can_paste,
-                ),
-                action("Select all", "", Action::SelectAll),
-                action("Clear scrollback", "", Action::ClearScrollback),
-                Item::Separator,
-                Item::Submenu {
-                    label: "Phosphor",
-                    id: PanelId::Phosphor,
-                },
-                Item::Submenu {
-                    label: "Effects",
-                    id: PanelId::Effects,
-                },
-                Item::Submenu {
-                    label: "Presets",
-                    id: PanelId::Presets,
-                },
-                Item::Submenu {
-                    label: "View",
-                    id: PanelId::View,
-                },
-                Item::Separator,
-                action("New tab", "Ctrl+Shift+T", Action::NewTab),
-                action("Close tab", "Ctrl+Shift+W", Action::CloseTab),
-                action("New window", "", Action::NewWindow),
-                action("Save settings", "", Action::SaveSettings),
-                action("About retroTerm", "", Action::About),
-                action("Quit", "", Action::Quit),
-            ],
+            ctx.link
+                .iter()
+                .flat_map(|_| {
+                    [
+                        action("Open link", "Ctrl+click", Action::OpenLink),
+                        action("Copy link address", "", Action::CopyLink),
+                        Item::Separator,
+                    ]
+                })
+                .chain([
+                    with_enabled(
+                        action("Copy", "Ctrl+Shift+C", Action::Copy),
+                        ctx.has_selection,
+                    ),
+                    with_enabled(
+                        action("Paste", "Ctrl+Shift+V", Action::Paste),
+                        ctx.can_paste,
+                    ),
+                    action("Select all", "", Action::SelectAll),
+                    action("Find...", "Ctrl+Shift+F", Action::Find),
+                    action("Clear scrollback", "", Action::ClearScrollback),
+                    Item::Separator,
+                    Item::Submenu {
+                        label: "Phosphor",
+                        id: PanelId::Phosphor,
+                    },
+                    Item::Submenu {
+                        label: "Effects",
+                        id: PanelId::Effects,
+                    },
+                    Item::Submenu {
+                        label: "Presets",
+                        id: PanelId::Presets,
+                    },
+                    Item::Submenu {
+                        label: "View",
+                        id: PanelId::View,
+                    },
+                    Item::Submenu {
+                        label: "Sound",
+                        id: PanelId::Sound,
+                    },
+                    Item::Separator,
+                    action("New tab", "Ctrl+Shift+T", Action::NewTab),
+                    action("Close tab", "Ctrl+Shift+W", Action::CloseTab),
+                    action("New window", "", Action::NewWindow),
+                    action("Save settings", "", Action::SaveSettings),
+                    action("About retroTerm", "", Action::About),
+                    action("Quit", "", Action::Quit),
+                ])
+                .collect(),
         ),
         PanelId::Phosphor => {
-            let mut items: Vec<Item> = [
-                Phosphor::Green,
-                Phosphor::Amber,
-                Phosphor::White,
-                Phosphor::Color,
-            ]
-            .into_iter()
-            .map(|p| {
-                let s = if p == Phosphor::Color {
-                    Swatch::Rainbow
-                } else {
-                    Swatch::Solid(p.rgb())
-                };
-                with_swatch(
-                    marked(
-                        p.label(),
-                        "",
-                        Action::Phosphor(p),
-                        Mark::Radio(crt.phosphor == p),
-                    ),
-                    s,
-                )
-            })
-            .collect();
+            let mut items: Vec<Item> = Phosphor::ALL
+                .into_iter()
+                .map(|p| {
+                    let s = match p {
+                        Phosphor::Color => Swatch::Rainbow,
+                        Phosphor::Custom => Swatch::Solid(
+                            CrtConfig {
+                                phosphor: p,
+                                ..crt.clone()
+                            }
+                            .tint(),
+                        ),
+                        _ => Swatch::Solid(p.rgb()),
+                    };
+                    with_swatch(
+                        marked(
+                            p.label(),
+                            "",
+                            Action::Phosphor(p),
+                            Mark::Radio(crt.phosphor == p),
+                        ),
+                        s,
+                    )
+                })
+                .collect();
+            // Custom color sliders; moving one selects Custom.
+            items.extend(Param::COLOR.iter().map(|&p| Item::Slider {
+                param: p,
+                value: p.get(crt),
+            }));
             items.push(Item::Separator);
             items.push(marked(
                 "CRT effects",
@@ -255,12 +309,14 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
         PanelId::Effects => {
             let mut items: Vec<Item> = Param::ALL
                 .iter()
+                .chain([&Param::BurnIn])
                 .map(|&p| Item::Slider {
                     param: p,
                     value: p.get(crt),
                 })
                 .collect();
             items.push(Item::Separator);
+            items.push(action("Degauss", "Ctrl+Shift+D", Action::Degauss));
             items.push(marked(
                 "Animate flicker & noise",
                 "",
@@ -276,9 +332,8 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
             items.push(action("Reset to defaults", "", Action::ResetEffects));
             ("Effects".into(), items)
         }
-        PanelId::Presets => (
-            "Presets".into(),
-            Preset::ALL
+        PanelId::Presets => {
+            let mut items: Vec<Item> = Preset::ALL
                 .iter()
                 .map(|&p| {
                     marked(
@@ -288,8 +343,92 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                         Mark::Radio(p.matches(crt)),
                     )
                 })
-                .collect(),
-        ),
+                .collect();
+            items.push(Item::Separator);
+            items.extend(
+                ctx.looks.iter().enumerate().map(|(i, l)| {
+                    marked(&l.name, "", Action::Look(i), Mark::Radio(l.matches(crt)))
+                }),
+            );
+            items.push(with_enabled(
+                action("Save current look", "", Action::SaveLook),
+                ctx.looks.len() < MAX_LOOKS && !ctx.looks.iter().any(|l| l.matches(crt)),
+            ));
+            items.push(with_enabled(
+                action("Delete this look", "", Action::DeleteLook),
+                ctx.looks.iter().any(|l| l.matches(crt)),
+            ));
+            ("Presets".into(), items)
+        }
+        PanelId::Saver => {
+            let sv = &ctx.screensaver;
+            let mut items: Vec<Item> = SaverKind::ALL
+                .iter()
+                .map(|&k| marked(k.label(), "", Action::Saver(k), Mark::Radio(sv.kind == k)))
+                .collect();
+            items.push(Item::Separator);
+            let on = sv.kind != SaverKind::Off;
+            items.extend(SAVER_MINUTES.iter().map(|&m| {
+                let label = if m == 1 {
+                    "After 1 minute".to_string()
+                } else {
+                    format!("After {m} minutes")
+                };
+                with_enabled(
+                    marked(
+                        &label,
+                        "",
+                        Action::SaverMinutes(m),
+                        Mark::Radio(sv.minutes == m),
+                    ),
+                    on,
+                )
+            }));
+            items.push(Item::Separator);
+            items.push(with_enabled(
+                action("Preview", "", Action::SaverPreview),
+                on,
+            ));
+            ("Screen saver".into(), items)
+        }
+        PanelId::Sound => {
+            let snd = &ctx.sound;
+            let mut items = vec![
+                marked(
+                    "Sound effects",
+                    "",
+                    Action::ToggleSound,
+                    Mark::Check(snd.enabled),
+                ),
+                with_enabled(
+                    marked(
+                        "Key clicks",
+                        "",
+                        Action::ToggleKeyClicks,
+                        Mark::Check(snd.key_clicks),
+                    ),
+                    snd.enabled,
+                ),
+                Item::Separator,
+            ];
+            items.extend(VOLUMES.iter().map(|&(label, v)| {
+                with_enabled(
+                    marked(
+                        label,
+                        "",
+                        Action::SetVolume(v),
+                        Mark::Radio((snd.volume - v).abs() < 0.01),
+                    ),
+                    snd.enabled,
+                )
+            }));
+            items.push(Item::Separator);
+            items.push(with_enabled(
+                action("Test sound", "", Action::TestSound),
+                snd.enabled,
+            ));
+            ("Sound".into(), items)
+        }
         PanelId::View => (
             "View".into(),
             vec![
@@ -303,6 +442,10 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                     Action::ToggleFullscreen,
                     Mark::Check(ctx.fullscreen),
                 ),
+                Item::Submenu {
+                    label: "Screen saver",
+                    id: PanelId::Saver,
+                },
             ],
         ),
         PanelId::About => (
@@ -318,6 +461,8 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 Item::Text("Ctrl+Shift+= - 0      Text size".into()),
                 Item::Text("Shift+PgUp / PgDn     Scrollback".into()),
                 Item::Text("Shift+drag            Select in apps".into()),
+                Item::Text("Ctrl+Shift+F          Find".into()),
+                Item::Text("Ctrl+Shift+D          Degauss".into()),
                 Item::Text("F11                   Fullscreen".into()),
                 Item::Separator,
                 action("OK", "", Action::CloseMenu),
@@ -1024,11 +1169,45 @@ impl Toast {
 mod tests {
     use super::*;
 
+    #[test]
+    fn root_offers_find_and_link_items_only_on_links() {
+        let has = |items: &[Item], a: Action| {
+            items
+                .iter()
+                .any(|i| matches!(i, Item::Action { action, .. } if *action == a))
+        };
+        let (_, plain) = build(PanelId::Root, &ctx());
+        assert!(has(&plain, Action::Find));
+        assert!(!has(&plain, Action::OpenLink) && !has(&plain, Action::CopyLink));
+
+        let on_link = MenuContext {
+            link: Some("https://example.com".into()),
+            ..ctx()
+        };
+        let (_, items) = build(PanelId::Root, &on_link);
+        assert!(matches!(
+            &items[0],
+            Item::Action {
+                action: Action::OpenLink,
+                ..
+            }
+        ));
+        assert!(has(&items, Action::CopyLink) && has(&items, Action::Find));
+        assert_eq!(items.len(), plain.len() + 3);
+    }
+
     fn ctx() -> MenuContext {
         MenuContext {
             has_selection: false,
             can_paste: true,
             fullscreen: false,
+            link: None,
+            sound: SoundConfig::default(),
+            screensaver: ScreensaverConfig::default(),
+            looks: vec![Look {
+                name: "My look 1".into(),
+                crt: Preset::Crisp.apply(&CrtConfig::default()),
+            }],
             crt: CrtConfig {
                 phosphor: Phosphor::Amber,
                 ..CrtConfig::default()
@@ -1063,12 +1242,14 @@ mod tests {
         line.into_iter().collect()
     }
 
-    const PANELS: [PanelId; 6] = [
+    const PANELS: [PanelId; 8] = [
         PanelId::Root,
         PanelId::Phosphor,
         PanelId::Effects,
         PanelId::Presets,
         PanelId::View,
+        PanelId::Sound,
+        PanelId::Saver,
         PanelId::About,
     ];
 

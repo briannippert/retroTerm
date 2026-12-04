@@ -3,6 +3,7 @@
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::{Term, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use bytemuck::{Pod, Zeroable};
@@ -131,6 +132,28 @@ pub struct FrameCells {
     pub clear: [f32; 4],
 }
 
+/// Search hits and the hovered link, in grid points.
+#[derive(Default)]
+pub struct Marks<'a> {
+    pub matches: &'a [Match],
+    pub current: Option<&'a Match>,
+    pub link: Option<&'a Match>,
+}
+
+/// Find-bar match colors. Pure grays, so they read as brightness steps
+/// under the mono phosphor tint.
+const MATCH_BG: Rgb = Rgb {
+    r: 0x70,
+    g: 0x70,
+    b: 0x70,
+};
+const CURRENT_BG: Rgb = Rgb {
+    r: 0xff,
+    g: 0xff,
+    b: 0xff,
+};
+const CURRENT_FG: Rgb = Rgb { r: 0, g: 0, b: 0 };
+
 pub struct CursorStyle {
     pub visible: bool,
     pub focused: bool,
@@ -142,6 +165,7 @@ pub fn build<T: EventListener>(
     palette: &Palette,
     layout: &Layout,
     cursor: CursorStyle,
+    marks: &Marks,
 ) -> FrameCells {
     let content = term.renderable_content();
     let colors = content.colors;
@@ -184,6 +208,13 @@ pub fn build<T: EventListener>(
                 fg = default_bg;
                 bg = palette.get(colors, NamedColor::Foreground as usize);
             }
+        }
+        let point = indexed.point;
+        if marks.current.is_some_and(|m| m.contains(&point)) {
+            bg = CURRENT_BG;
+            fg = CURRENT_FG;
+        } else if marks.matches.iter().any(|m| m.contains(&point)) {
+            bg = MATCH_BG;
         }
         if cell.flags.contains(Flags::HIDDEN) {
             fg = bg;
@@ -243,7 +274,9 @@ pub fn build<T: EventListener>(
         }
 
         let line_h = (ch / 16.0).round().max(1.0);
-        if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+        if cell.flags.intersects(Flags::ALL_UNDERLINES)
+            || marks.link.is_some_and(|m| m.contains(&point))
+        {
             out.fg
                 .push(quad([x, y + ch - 2.0 * line_h, width, line_h], fgc));
         }
@@ -460,6 +493,62 @@ pub fn draw_tab_bar(
                     kind: 1.0,
                 });
             }
+        }
+    }
+}
+
+/// Loose characters at grid cells of `layout` (screensavers, burn-in
+/// ghosts), each with its own color.
+pub fn draw_chars(
+    chars: impl IntoIterator<Item = (usize, usize, char, [f32; 4])>,
+    raster: &mut FontRaster,
+    layout: &Layout,
+    out: &mut Vec<Instance>,
+) {
+    for (col, row, ch, color) in chars {
+        if col >= layout.cols || row >= layout.rows || ch == ' ' {
+            continue;
+        }
+        if let Some(g) = raster.glyph(ch, Style::default()) {
+            let x = layout.origin_x + col as f32 * layout.cell_w;
+            let y = layout.origin_y + row as f32 * layout.cell_h;
+            out.push(Instance {
+                rect: [x + g.offset[0], y + g.offset[1], g.size[0], g.size[1]],
+                uv: g.uv,
+                color,
+                kind: 1.0,
+            });
+        }
+    }
+}
+
+/// The find bar: one text row of `screen`, styled like the tab bar.
+pub fn draw_find_bar(
+    text: &str,
+    row: usize,
+    raster: &mut FontRaster,
+    screen: &Layout,
+    out: &mut FrameCells,
+) {
+    const BAR: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
+    const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    let (cw, ch) = (screen.cell_w, screen.cell_h);
+    let x0 = screen.origin_x;
+    let y0 = screen.origin_y + row.min(screen.rows.saturating_sub(1)) as f32 * ch;
+    out.bg
+        .push(quad([x0, y0, screen.cols as f32 * cw, ch], BAR));
+    for (k, c) in text.chars().take(screen.cols).enumerate() {
+        if c == ' ' {
+            continue;
+        }
+        if let Some(g) = raster.glyph(c, Style::default()) {
+            let gx = x0 + k as f32 * cw;
+            out.fg.push(Instance {
+                rect: [gx + g.offset[0], y0 + g.offset[1], g.size[0], g.size[1]],
+                uv: g.uv,
+                color: TEXT,
+                kind: 1.0,
+            });
         }
     }
 }

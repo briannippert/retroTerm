@@ -41,6 +41,9 @@ linux:
     key: cargo-linux
     paths: [.cargo-home/registry, .cargo-home/git, target/]
   script:
+    # cpal (sound) links ALSA.
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends libasound2-dev pkg-config >/dev/null
     - cargo test --locked
     - packaging/build-deb.sh
     - version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"

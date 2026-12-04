@@ -23,6 +23,8 @@ cargo run --release -- --phosphor amber
 cargo run --release -- -e htop
 ```
 
+On Linux, building needs the ALSA headers for sound: `sudo apt install libasound2-dev pkg-config` (Debian/Ubuntu).
+
 The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr/share/fonts/pc/Px_IBM_VGA8.ttf`). If that isn't installed, retroTerm falls back to DejaVu Sans Mono. See `config.example.toml` for all settings. The config lives at `~/.config/retroterm/config.toml` on Linux (see [Platforms](#platforms) for macOS and Windows).
 
 ## Platforms
@@ -42,6 +44,17 @@ retroTerm uses `Px_IBM_VGA8.ttf` whenever it's installed: on macOS in `~/Library
 **macOS:** the app is ad-hoc signed but not notarized. The first time you open it, right-click `retroTerm.app` and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/retroTerm.app`. To build locally, run `packaging/macos/build-macos.sh` (needs `rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
 
 **Windows:** the release build has no console window, so `--help` output isn't visible there. To build on a Windows machine, run `packaging\windows\build-zip.ps1`. After changing the icon PNGs, regenerate `packaging/icons/retroterm.ico` with `packaging/make-ico.py packaging/icons/retroterm.ico packaging/icons/retroterm-{16,24,32,48,64,256}.png`.
+
+## Updating to the latest build
+
+These scripts download the newest successful CI build of `main` from GitLab and install it:
+
+```sh
+packaging/update-linux.sh          # .deb via apt, or --tarball for ~/.local/bin
+packaging/macos/update-macos.sh    # replaces /Applications/retroTerm.app
+```
+
+They download through [glab](https://gitlab.com/gitlab-org/cli), so log in once first with `glab auth login --hostname ubuntu-desktop.taile0c276.ts.net`. Pass `--ref vX.Y.Z` to install a tagged build instead of `main`. If the same build is already installed, the script does nothing unless you pass `--force`. Run either script with `--help` to see all options.
 
 ## Install as a .deb
 
@@ -64,6 +77,9 @@ The icon source is `packaging/retroterm.svg`. After editing it, regenerate the P
 | Ctrl+Shift+E | Toggle CRT effects |
 | Ctrl+Shift+= / - / 0 | Font size up / down / reset |
 | Shift+PgUp / PgDn / Home / End | Scrollback |
+| Ctrl+Shift+F | Find in scrollback |
+| Ctrl+Shift+D | Degauss |
+| Ctrl+click | Open link (Ctrl+Shift+click in mouse-aware apps) |
 | F11 | Fullscreen |
 | Ctrl+Shift+T / W | New tab / close tab |
 | Ctrl+PgDn / PgUp, Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
@@ -74,6 +90,42 @@ The icon source is `packaging/retroterm.svg`. After editing it, regenerate the P
 When more than one tab is open, the top row becomes a tab bar. Click a tab to switch to it, middle-click a tab to close it, or click `[+]` to open a new one. New Tab and Close Tab are also in the right-click menu. A tab's label is the title its shell sets, and a ♪ marks a tab whose bell rang in the background. On Linux, a new tab starts in the current tab's directory. `-e PROGRAM` runs only in the first tab; later tabs open your shell. Closing the last tab, or exiting its shell, closes the window.
 
 
+## CRT extras
+
+* **Degauss** (Ctrl+Shift+D, or Effects → Degauss): the picture shakes and rainbow blotches swirl and fade over about two seconds, the way a monitor's degaussing coil did, with the matching "bwong".
+* **Custom phosphor:** pick any hue and saturation from the Phosphor menu. It works like the other mono phosphors.
+* **Saved looks:** save your tuned settings as named looks in the Presets menu. They're stored as `[[look]]` tables in the config; you can rename them there.
+* **Burn-in** (Effects slider, off by default): text that stays in one place for minutes slowly burns into the phosphor. It shows as a faint ghost after the screen changes, and heals over about half an hour. It builds while the window is idle, too. Turning the slider up makes ghosts more visible. Saved looks and presets don't change it.
+
+## Screen saver
+
+After a stretch with no keyboard or mouse input (10 minutes by default), retroTerm shows a text-mode screen saver inside the CRT. Any key, click, scroll or real mouse movement brings the terminal back, and that input isn't passed to the terminal. Pick the saver and the delay in View → Screen saver:
+
+* **Starfield:** stars rush toward you.
+* **Character rain:** columns of falling characters.
+* **Bouncing logo:** a retroTerm badge that bounces off the edges and flashes when it hits one.
+* **Blank screen:** just the dark tube.
+* **Off.**
+
+The delay can be 1, 5, 10, 30 or 60 minutes, and **Preview** starts the saver right away. Your choice is saved under `[screensaver]`.
+
+## Sound
+
+retroTerm makes the noises an old monitor made. All of them are synthesized in code, so no audio files ship:
+
+* **Power on:** a relay thunk, static crackle, mains hum and a faint flyback whine. It plays with the power-on animation.
+* **Power off:** a falling zap as the picture collapses.
+* **Bell:** a PC-speaker square-wave beep. A burst of bells beeps once.
+* **Key clicks** (off by default): a short mechanical click for each key you type.
+
+The **Sound** submenu turns sound effects and key clicks on or off, sets the volume (Quiet, Medium or Loud) and has a **Test sound** button that plays a degauss "bwong". These choices are saved with your other settings, under `[sound]`. retroTerm opens the audio device only when the first sound plays, and pauses it when nothing is playing. If there's no audio device, it stays silent.
+
+## Find and links
+
+Press **Ctrl+Shift+F**, or choose **Find...** in the menu, to search the scrollback. A find bar opens on the bottom row; it moves to the top if the current match is on the bottom row. Results update as you type, starting from the newest output. **Enter** (or ↑) goes to the next older match, and **Shift+Enter** (or ↓) to the next newer one. Searches wrap around at both ends. The bar shows which match you're on and how many there are. Every match on screen is highlighted, and the current one is highlighted brighter. The query is a regular expression. It ignores case unless you type a capital letter. Ctrl+Shift+V pastes into the query. **Esc** closes the bar, jumps back to the live screen and leaves the last match selected, so Ctrl+Shift+C copies it.
+
+Hold **Ctrl** over a URL to underline it, then **Ctrl+click** to open it in your default browser. In mouse-aware apps, use **Ctrl+Shift+click**. retroTerm recognizes `http(s)://`, `ftp://`, `file://` and `mailto:` links, including links that wrap onto the next line, and leaves trailing punctuation out of the link. It also recognizes links that programs mark with OSC 8 (`ls --hyperlink`, `gcc` diagnostics and similar), even when the visible text isn't a URL. Right-click a link to get **Open link** and **Copy link address** in the menu.
+
 ## Screenshots for debugging
 
 `RETROTERM_SCREENSHOT=out.png` writes one rendered frame to `out.png` and then exits. The capture happens after `RETROTERM_SCREENSHOT_DELAY` seconds (default 2.5). This is how the images above were made.
@@ -83,11 +135,12 @@ When more than one tab is open, the top row becomes a tab bar. Click a tab to sw
 * **Selection:** drag to select. Double-click selects a word and triple-click selects a line. Selection follows the screen curvature, so you select what you see.
 * **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
 * **Menu:** right-click (Shift+right-click in mouse-aware apps), or press Ctrl+Shift+M or the Menu key to open it at the text cursor. It has cascading submenus:
-  * **Phosphor:** green, amber, white or color, with color swatches, and CRT effects on/off.
-  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, color fringe, vignette, flicker, noise, hum bar, glass and brightness, plus animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
-  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro. A dot marks the one your settings match.
-  * **View:** text size and fullscreen.
-  * **New window, Save settings, About.** Save settings writes the current look and text size to your config file, keeping your comments.
+  * **Phosphor:** green, amber, white, custom or color, with color swatches, and CRT effects on/off. Hue and saturation sliders set the custom phosphor; moving either one switches to it.
+  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, color fringe, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus **Degauss**, animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
+  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, followed by your own saved looks. A dot marks the one your settings match. **Save current look** adds your current settings as "My look 1", "My look 2" and so on (up to 9). **Delete this look** removes the selected one.
+  * **View:** text size, fullscreen and the screen saver. In fullscreen there's no bezel and the picture fills the whole screen.
+  * **Sound:** sound effects, key clicks, volume and a test sound.
+  * **New window, Save settings, About.** Save settings writes the current look, text size and window size to your config file, keeping your comments. You rarely need it: when you quit, retroTerm writes back anything you changed, so the next launch starts where you left off. Settings you didn't touch, including one-off flags like `--phosphor`, aren't saved.
 
   Keys: ↑/↓ move, → opens a submenu, ← closes it, Enter or Space activates, Esc closes, and the underlined letter jumps straight to an item.
 * **Focus reporting** (mode 1004) is supported.

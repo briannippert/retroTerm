@@ -6,7 +6,7 @@ struct Crt {
     d: vec4<f32>, // hum bar, glass, brightness, mono (0/1)
     e: vec4<f32>, // phosphor rgb, effects enabled (0/1)
     f: vec4<f32>, // beam scale x, beam scale y, power flash, bell flash
-    g: vec4<f32>, // overscan (bezel), tube outline curvature, unused, unused
+    g: vec4<f32>, // overscan (bezel), tube outline curvature, corner radius, degauss secs (<0 off)
     swatch: array<vec4<f32>, 4>, // uv rects that keep their true color
 };
 
@@ -49,7 +49,11 @@ fn hash(p: vec2<f32>) -> f32 {
 
 // 1 inside the rounded-rectangle tube face, 0 outside, anti-aliased edge.
 fn tube(t: vec2<f32>, res: vec2<f32>) -> f32 {
-    let r = 0.04 * min(res.x, res.y);
+    // No bezel and square corners (fullscreen): the face is the whole window.
+    if (u.g.x <= 1.0 && u.g.z <= 0.0) {
+        return 1.0;
+    }
+    let r = u.g.z * min(res.x, res.y);
     let px = t * res;
     let q = abs(px - res * 0.5) - (res * 0.5 - vec2<f32>(r));
     let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -81,7 +85,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(flat_col, 1.0);
     }
 
-    let t = crt_map(in.uv);
+    // Degauss: the coil's field shakes the picture and smears color purity.
+    var dg = 0.0;
+    if (u.g.w >= 0.0) {
+        dg = smoothstep(0.0, 0.05, u.g.w) * exp(-u.g.w * 2.4);
+    }
+    var t = crt_map(in.uv);
+    if (dg > 0.0) {
+        let wob = vec2<f32>(sin(t.y * 23.0 + time * 47.0), sin(t.x * 17.0 + time * 39.0));
+        let breathe = 1.0 + 0.02 * dg * sin(u.g.w * 6.2831853 * 7.0);
+        t = (t - 0.5) * breathe + 0.5 + wob * 0.006 * dg;
+    }
     // The glass outline bends more than the picture, so text stays legible.
     let tm = barrel(in.uv, u.g.y);
     let face = tube(tm, res);
@@ -91,8 +105,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let half_ext = max(scale * 0.5, 2.0 / res);
     let rel = t - 0.5;
     let edge = 1.0 / res;
-    let beam = (1.0 - smoothstep(half_ext.x - edge.x, half_ext.x + edge.x, abs(rel.x)))
+    var beam = (1.0 - smoothstep(half_ext.x - edge.x, half_ext.x + edge.x, abs(rel.x)))
              * (1.0 - smoothstep(half_ext.y - edge.y, half_ext.y + edge.y, abs(rel.y)));
+    // At full size the picture runs to the glass; where curvature reaches
+    // past the texture, the clamped edge (background) shows, not black.
+    if (scale.x >= 1.0 && scale.y >= 1.0) {
+        beam = 1.0;
+    }
     let tp = rel / scale + 0.5;
 
     var col = sample_screen(tp, res) * beam;
@@ -117,6 +136,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (mono && !in_swatch(tp)) {
         let l = luma(col);
         col = phos * l + vec3<f32>(max(l - 0.85, 0.0) * 0.6);
+    }
+
+    // Degauss color swirl: rainbow blotches that drift and fade.
+    if (dg > 0.0) {
+        let a = t.x * 7.0 + t.y * 5.0 + sin(t.x * 3.0 - t.y * 4.0 + time * 3.0) * 2.0 + time * 5.0;
+        let swirl = vec3<f32>(sin(a), sin(a + 2.094), sin(a + 4.189));
+        let amount = dg * select(1.0, 0.6, mono);
+        col = max(col * (1.0 + swirl * amount * 0.9) + luma(col) * swirl * amount * 0.25, vec3<f32>(0.0));
     }
 
     // Phosphor never quite reaches black.

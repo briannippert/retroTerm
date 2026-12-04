@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Direction, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{TermMode, viewport_to_point};
+use alacritty_terminal::term::search::Match;
+use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -16,22 +17,31 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
-use crate::config::{self, Config, CrtConfig, ShellConfig};
+use crate::burn::{self, BurnIn};
+use crate::config::{
+    self, Config, CrtConfig, Look, Param, Persisted, Phosphor, SaverKind, ScreensaverConfig,
+    ShellConfig, SoundConfig,
+};
 use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
 use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
 use crate::render::atlas::FontRaster;
 use crate::render::crt::CrtUniforms;
-use crate::render::grid::{self, CursorStyle, Palette};
+use crate::render::grid::{self, CursorStyle, Marks, Palette};
 use crate::render::{Layout, OVERSCAN, Renderer, crt_map};
+use crate::saver::Saver;
+use crate::search::{self, LinkFinder, Search};
 use crate::session::{Session, SessionOptions, TabId, TermSize, UserEvent};
+use crate::sound::{self, Audio, Sound};
 use crate::tabs::{self, Hit};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BLINK: Duration = Duration::from_millis(530);
 const POWER_ON_SECS: f32 = 0.9;
-const POWER_OFF_SECS: f32 = 0.75;
+pub(crate) const POWER_OFF_SECS: f32 = 0.75;
+/// Tube corner radius, as a fraction of the window's shorter side.
+const TUBE_CORNER: f32 = 0.04;
 /// Keep animating this long after output so persistence trails can fade.
 const SETTLE: Duration = Duration::from_millis(600);
 
@@ -153,6 +163,19 @@ struct State {
     layout: Layout,
     palette: Palette,
     crt: CrtConfig,
+    sound: SoundConfig,
+    screensaver: ScreensaverConfig,
+    looks: Vec<Look>,
+    /// Running screensaver, its start, and the mouse position then.
+    saver: Option<(Saver, Instant, PhysicalPosition<f64>)>,
+    /// Last keyboard or mouse input, for the screensaver's idle timer.
+    last_input: Instant,
+    burn: BurnIn,
+    burn_at: Instant,
+    degauss_at: Option<Instant>,
+    audio: Audio,
+    /// Rotates through the key-click variants.
+    click_variant: u8,
     font_px: f32,
     scale: f32,
     mods: ModifiersState,
@@ -160,11 +183,21 @@ struct State {
     mouse: PhysicalPosition<f64>,
     selecting: bool,
     menu: Option<Menu>,
+    /// The link the menu was opened on (for Open/Copy link).
+    menu_link: Option<String>,
+    /// Find bar, while open.
+    search: Option<Search>,
+    links: LinkFinder,
+    /// Link under the mouse while Ctrl is held: underlined, Ctrl+click opens.
+    hover_link: Option<(Match, String)>,
     /// Left button held on a menu slider: dragging adjusts it.
     menu_drag: bool,
     toast: Option<Toast>,
     /// Where "Save settings" writes.
     config_path: Option<std::path::PathBuf>,
+    /// The look and window size as of startup or the last save; on exit,
+    /// anything that differs is written back so the next launch resumes it.
+    saved: Persisted,
     swallow_release: bool,
     click_count: u8,
     last_click: Option<(Instant, (usize, usize))>,
@@ -182,6 +215,9 @@ struct State {
     exit_now: bool,
     /// RETROTERM_SCREENSHOT: (when, path) to capture one frame then quit.
     screenshot: Option<(Instant, std::path::PathBuf)>,
+    /// Started for a screenshot: stays set after the capture, so the run
+    /// never saves settings, plays sound or starts the screensaver.
+    screenshot_run: bool,
 }
 
 impl App {
@@ -236,7 +272,13 @@ impl App {
         }
         let renderer = pollster::block_on(Renderer::new(window.clone(), raster))?;
         let (pw, ph) = renderer.size();
-        let layout = Layout::new(pw, ph, renderer.raster.cell_w, renderer.raster.cell_h);
+        let layout = Layout::new(
+            pw,
+            ph,
+            renderer.raster.cell_w,
+            renderer.raster.cell_h,
+            false,
+        );
         let clipboard = arboard::Clipboard::new()
             .map_err(|e| log::warn!("clipboard unavailable: {e}"))
             .ok();
@@ -256,6 +298,16 @@ impl App {
             layout,
             palette: Palette::default(),
             crt: self.cfg.crt.clone(),
+            sound: self.cfg.sound.clone(),
+            screensaver: self.cfg.screensaver.clone(),
+            looks: self.cfg.looks.clone(),
+            saver: None,
+            last_input: now,
+            burn: BurnIn::new(),
+            burn_at: now,
+            degauss_at: None,
+            audio: Audio::new(),
+            click_variant: 0,
             font_px: self.cfg.font.size,
             scale,
             mods: ModifiersState::empty(),
@@ -263,9 +315,14 @@ impl App {
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
             menu: None,
+            menu_link: None,
+            search: None,
+            links: LinkFinder::new(),
+            hover_link: None,
             menu_drag: false,
             toast: None,
             config_path: self.config_path.clone(),
+            saved: Persisted::from_config(&self.cfg),
             swallow_release: false,
             click_count: 0,
             last_click: None,
@@ -281,6 +338,7 @@ impl App {
             power_off_at: None,
             bell_at: None,
             exit_now: false,
+            screenshot_run: std::env::var_os("RETROTERM_SCREENSHOT").is_some(),
             screenshot: std::env::var_os("RETROTERM_SCREENSHOT").map(|p| {
                 let delay = std::env::var("RETROTERM_SCREENSHOT_DELAY")
                     .ok()
@@ -295,6 +353,9 @@ impl App {
             .unwrap_or(&self.cfg.shell)
             .clone();
         st.spawn_tab(&first, None)?;
+        if st.power_on_at.is_some() {
+            st.play(Sound::PowerOn);
+        }
         Ok(st)
     }
 }
@@ -307,6 +368,7 @@ impl State {
             h,
             self.renderer.raster.cell_w,
             self.renderer.raster.cell_h,
+            self.is_fullscreen(),
         );
         let mut layout = screen;
         if self.show_tab_bar() && screen.rows > 1 {
@@ -390,6 +452,9 @@ impl State {
             self.begin_power_off();
             return;
         }
+        if i == self.active {
+            self.close_search();
+        }
         // Dropping the session hangs up its shell.
         self.tabs.remove(i);
         if i < self.active || self.active >= self.tabs.len() {
@@ -404,6 +469,7 @@ impl State {
             return;
         }
         if i != self.active {
+            self.close_search();
             self.send_focus(false);
             self.active = i;
             self.send_focus(self.focused);
@@ -414,6 +480,8 @@ impl State {
     /// Reset per-tab interaction state after the active tab changes.
     fn tab_switched(&mut self) {
         self.tabs[self.active].bell = false;
+        self.search = None;
+        self.set_hover_link(None);
         self.selecting = false;
         self.held_button = None;
         self.last_report_cell = None;
@@ -499,6 +567,7 @@ impl State {
             self.exit_now = true;
         } else if self.crt.enabled && self.crt.power_on {
             self.power_off_at = Some(Instant::now());
+            self.play(Sound::PowerOff);
             self.window.request_redraw();
         } else {
             self.exit_now = true;
@@ -519,6 +588,8 @@ impl State {
             || self.screenshot.is_some()
             || self.toast.is_some()
             || self.menu.as_ref().is_some_and(|m| m.animating(now))
+            || self.degauss_at.is_some()
+            || self.saver.as_ref().is_some_and(|(s, ..)| s.animated())
     }
 
     // ------------------------------------------------------------ clipboard
@@ -549,6 +620,9 @@ impl State {
 
     fn on_key(&mut self, ev: &KeyEvent) {
         if ev.state != ElementState::Pressed {
+            return;
+        }
+        if self.user_input() {
             return;
         }
         let m = self.mods;
@@ -588,6 +662,11 @@ impl State {
             return;
         }
 
+        if self.search.is_some() {
+            self.search_key(ev);
+            return;
+        }
+
         if matches!(ev.logical_key, Key::Named(NamedKey::ContextMenu))
             || (m.control_key()
                 && m.shift_key()
@@ -611,6 +690,8 @@ impl State {
                 KeyCode::Digit0 => Some(Action::FontReset),
                 KeyCode::KeyT => Some(Action::NewTab),
                 KeyCode::KeyW => Some(Action::CloseTab),
+                KeyCode::KeyF => Some(Action::Find),
+                KeyCode::KeyD => Some(Action::Degauss),
                 _ => tab_digit(code).map(Action::SelectTab),
             };
             if let Some(action) = action {
@@ -672,6 +753,10 @@ impl State {
             )
         };
         if let Some(bytes) = bytes {
+            if self.sound.key_clicks && !ev.repeat {
+                self.click_variant = (self.click_variant + 1) % sound::KEY_CLICK_VARIANTS;
+                self.play(Sound::KeyClick(self.click_variant));
+            }
             {
                 let mut term = self.session().term.lock();
                 term.scroll_display(Scroll::Bottom);
@@ -719,6 +804,8 @@ impl State {
                     .is_none()
                     .then_some(Fullscreen::Borderless(None));
                 self.window.set_fullscreen(fs);
+                // Resized usually follows, but not if the size didn't change.
+                self.relayout();
             }
             Action::ToggleAnimate => self.crt.animate = !self.crt.animate,
             Action::TogglePowerOn => self.crt.power_on = !self.crt.power_on,
@@ -728,7 +815,12 @@ impl State {
                     ..CrtConfig::default()
                 };
             }
-            Action::SetParam(param, v) => param.set(&mut self.crt, v),
+            Action::SetParam(param, v) => {
+                param.set(&mut self.crt, v);
+                if Param::COLOR.contains(&param) {
+                    self.crt.phosphor = Phosphor::Custom;
+                }
+            }
             Action::Preset(p) => self.crt = p.apply(&self.crt),
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.active),
@@ -742,6 +834,58 @@ impl State {
                 self.menu = Some(Menu::about(self.menu_ctx(), &metrics, Instant::now()));
             }
             Action::CloseMenu => self.close_menu(),
+            Action::Find => self.open_search(),
+            Action::ToggleSound => self.sound.enabled = !self.sound.enabled,
+            Action::ToggleKeyClicks => {
+                self.sound.key_clicks = !self.sound.key_clicks;
+                if self.sound.key_clicks {
+                    self.play(Sound::KeyClick(0));
+                }
+            }
+            Action::SetVolume(v) => {
+                self.sound.volume = v;
+                self.play(Sound::Bell);
+            }
+            Action::TestSound => self.play(Sound::Bell),
+            Action::Degauss => {
+                self.degauss_at = Some(Instant::now());
+                self.play(Sound::Degauss);
+            }
+            Action::Look(i) => {
+                if let Some(l) = self.looks.get(i) {
+                    self.crt = l.apply(&self.crt);
+                }
+            }
+            Action::SaveLook => {
+                let name = (1..)
+                    .map(|n| format!("My look {n}"))
+                    .find(|n| self.looks.iter().all(|l| &l.name != n))
+                    .unwrap_or_default();
+                self.looks.push(Look {
+                    name: name.clone(),
+                    crt: self.crt.clone(),
+                });
+                self.toast(format!("Saved as \"{name}\""));
+            }
+            Action::DeleteLook => {
+                let crt = self.crt.clone();
+                self.looks.retain(|l| !l.matches(&crt));
+            }
+            Action::Saver(k) => self.screensaver.kind = k,
+            Action::SaverMinutes(m) => self.screensaver.minutes = m,
+            Action::SaverPreview => self.start_saver(),
+            Action::OpenLink => {
+                if let Some(url) = self.menu_link.clone() {
+                    self.open_url(&url);
+                }
+            }
+            Action::CopyLink => {
+                if let (Some(url), Some(cb)) = (self.menu_link.clone(), self.clipboard.as_mut())
+                    && let Err(e) = cb.set_text(url)
+                {
+                    log::warn!("copy link: {e}");
+                }
+            }
             Action::Quit => self.begin_power_off(),
         }
         self.damage();
@@ -762,6 +906,16 @@ impl State {
                 | Action::FontLarger
                 | Action::FontSmaller
                 | Action::FontReset
+                | Action::ToggleSound
+                | Action::ToggleKeyClicks
+                | Action::SetVolume(_)
+                | Action::TestSound
+                | Action::Degauss
+                | Action::Look(_)
+                | Action::SaveLook
+                | Action::DeleteLook
+                | Action::Saver(_)
+                | Action::SaverMinutes(_)
         );
         if !keep_open && !matches!(action, Action::About) {
             self.close_menu();
@@ -772,6 +926,204 @@ impl State {
             if let Some(menu) = self.menu.as_mut() {
                 menu.refresh(ctx, &metrics);
             }
+        }
+    }
+
+    // ------------------------------------------------------------ search
+
+    fn open_search(&mut self) {
+        if self.search.is_none() {
+            self.search = Some(Search::new());
+        }
+        self.damage();
+    }
+
+    /// Close the find bar, leaving the current match selected.
+    fn close_search(&mut self) {
+        if let Some(s) = self.search.take() {
+            let mut term = self.tabs[self.active].session.term.lock();
+            search::finish(&mut term, s.current.as_ref());
+            drop(term);
+            self.damage();
+        }
+    }
+
+    fn search_find(&mut self, direction: Direction) {
+        if let Some(s) = self.search.as_mut() {
+            let mut term = self.tabs[self.active].session.term.lock();
+            s.find(&mut term, direction);
+        }
+        self.damage();
+    }
+
+    /// Keys while the find bar is open. It takes every key, so nothing
+    /// typed into it reaches the shell.
+    fn search_key(&mut self, ev: &KeyEvent) {
+        let m = self.mods;
+        let ctrl_shift = m.control_key() && m.shift_key();
+        let code = ev.physical_key;
+        let edited = match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_search();
+                return;
+            }
+            _ if ctrl_shift && code == PhysicalKey::Code(KeyCode::KeyF) => {
+                self.close_search();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                let dir = if m.shift_key() {
+                    Direction::Right
+                } else {
+                    Direction::Left
+                };
+                self.search_find(dir);
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.search_find(Direction::Left);
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.search_find(Direction::Right);
+                return;
+            }
+            _ if ctrl_shift && code == PhysicalKey::Code(KeyCode::KeyV) => {
+                let text = self.clipboard.as_mut().and_then(|c| c.get_text().ok());
+                if let (Some(t), Some(s)) = (text, self.search.as_mut()) {
+                    s.paste(&t);
+                }
+                true
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(s) = self.search.as_mut() {
+                    s.backspace();
+                }
+                true
+            }
+            Key::Named(NamedKey::Space) if !m.control_key() && !m.alt_key() => {
+                if let Some(s) = self.search.as_mut() {
+                    s.push(' ');
+                }
+                true
+            }
+            Key::Character(c) if !m.control_key() && !m.alt_key() => {
+                if let Some(s) = self.search.as_mut() {
+                    c.chars().for_each(|ch| s.push(ch));
+                }
+                true
+            }
+            _ => false,
+        };
+        if edited {
+            // Search as you type, from the newest output back.
+            self.search_find(Direction::Left);
+        }
+    }
+
+    // ------------------------------------------------------------ links
+
+    /// The link under the mouse pointer, if it's over the terminal grid.
+    fn link_under_mouse(&mut self) -> Option<(Match, String)> {
+        if self.tab_bar_hit().is_some() {
+            return None;
+        }
+        let (x, y) = self.mouse_tex_px();
+        let l = &self.layout;
+        if y < l.origin_y || x < l.origin_x {
+            return None;
+        }
+        let (point, _) = self.mouse_point();
+        let term = self.tabs[self.active].session.term.lock();
+        self.links.link_at(&term, point)
+    }
+
+    fn set_hover_link(&mut self, link: Option<(Match, String)>) {
+        let had = self.hover_link.is_some();
+        if self.hover_link.as_ref().map(|l| &l.0) != link.as_ref().map(|l| &l.0) {
+            self.hover_link = link;
+            self.damage();
+        }
+        if had != self.hover_link.is_some() {
+            let icon = if self.hover_link.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            self.window.set_cursor(icon);
+        }
+    }
+
+    /// Ctrl held over a link: underline it and show a hand cursor.
+    fn update_hover_link(&mut self) {
+        let link = if self.mods.control_key() && self.menu.is_none() && !self.selecting {
+            self.link_under_mouse()
+        } else {
+            None
+        };
+        self.set_hover_link(link);
+    }
+
+    // ------------------------------------------------------------ screensaver
+
+    /// Note keyboard/mouse input. Returns true if it only dismissed the
+    /// screensaver (so the event shouldn't go further).
+    fn user_input(&mut self) -> bool {
+        let now = Instant::now();
+        self.last_input = now;
+        match &self.saver {
+            None => false,
+            // Ignore input for a moment so the click or key that started a
+            // preview doesn't end it straight away.
+            Some((_, since, _)) if now - *since < Duration::from_millis(800) => true,
+            Some(_) => {
+                self.saver = None;
+                self.damage();
+                true
+            }
+        }
+    }
+
+    fn start_saver(&mut self) {
+        let kind = self.screensaver.kind;
+        if kind == SaverKind::Off || self.saver.is_some() {
+            return;
+        }
+        self.close_menu();
+        self.set_hover_link(None);
+        let seed = self.start.elapsed().subsec_nanos();
+        self.saver = Some((Saver::new(kind, seed), Instant::now(), self.mouse));
+        self.damage();
+    }
+
+    /// Start the screensaver once input has been idle long enough.
+    fn check_saver(&mut self, now: Instant) {
+        let sv = &self.screensaver;
+        let idle = Duration::from_secs(sv.minutes.max(1) as u64 * 60);
+        if sv.kind != SaverKind::Off
+            && self.saver.is_none()
+            && !self.screenshot_run
+            && now - self.last_input >= idle
+        {
+            self.start_saver();
+        }
+    }
+
+    fn play(&mut self, s: Sound) {
+        // Screenshot runs are for testing the picture; keep them quiet.
+        if self.sound.enabled && !self.screenshot_run {
+            self.audio.play(s, self.sound.volume);
+        }
+    }
+
+    fn open_url(&mut self, url: &str) {
+        match search::open_url_command(url).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => self.toast(format!("Couldn't open link: {e}")),
         }
     }
 
@@ -794,12 +1146,60 @@ impl State {
         }
     }
 
+    fn snapshot(&self) -> Persisted {
+        let w = &self.window;
+        let window = (w.fullscreen().is_none() && !w.is_maximized()).then(|| {
+            let l = &self.screen;
+            (
+                l.cols.clamp(1, u16::MAX as usize) as u16,
+                l.rows.clamp(1, u16::MAX as usize) as u16,
+            )
+        });
+        Persisted {
+            crt: self.crt.clone(),
+            sound: self.sound.clone(),
+            screensaver: self.screensaver.clone(),
+            looks: self.looks.clone(),
+            font_size: self.font_px,
+            window,
+        }
+    }
+
+    fn write_snapshot(&mut self, path: &std::path::Path) -> Result<()> {
+        let now = self.snapshot();
+        config::save(path, &now)?;
+        self.saved = Persisted {
+            window: now.window.or(self.saved.window),
+            ..now
+        };
+        Ok(())
+    }
+
+    /// On exit: write back whatever changed since startup, so the next
+    /// launch looks the same. Untouched settings (including one-off CLI
+    /// overrides like `--phosphor`) are left alone.
+    fn persist(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let mut now = self.snapshot();
+        if now.window.is_none() {
+            now.window = self.saved.window;
+        }
+        if now == self.saved {
+            return;
+        }
+        if let Err(e) = self.write_snapshot(&path) {
+            log::error!("saving state on exit: {e:#}");
+        }
+    }
+
     fn save_settings(&mut self) {
         let Some(path) = self.config_path.clone() else {
             self.toast("No config directory found".into());
             return;
         };
-        match config::save(&path, &self.crt, self.font_px) {
+        match self.write_snapshot(&path) {
             Ok(()) => {
                 let shown = match dirs::home_dir()
                     .and_then(|h| path.strip_prefix(h).ok().map(|p| p.to_path_buf()))
@@ -822,11 +1222,9 @@ impl State {
         self.damage();
     }
 
-    /// Pixel size of menu text: half the terminal text, never below the
-    /// native 8x16 VGA size.
+    /// Pixel size of menu text: the same as the terminal text.
     fn menu_px(&self) -> f32 {
-        let native = 16.0 * self.scale.round().max(1.0);
-        (self.font_px * self.scale / 2.0).round().max(native)
+        self.font_px * self.scale
     }
 
     fn menu_metrics(&self) -> Metrics {
@@ -857,10 +1255,22 @@ impl State {
             can_paste: self.clipboard.is_some(),
             fullscreen: self.window.fullscreen().is_some(),
             crt: self.crt.clone(),
+            link: self.menu_link.clone(),
+            sound: self.sound.clone(),
+            screensaver: self.screensaver.clone(),
+            looks: self.looks.clone(),
         }
     }
 
+    /// Open the menu where the mouse is, with link items if it's on one.
+    fn open_menu_at_mouse(&mut self) {
+        self.menu_link = self.link_under_mouse().map(|(_, url)| url);
+        let at = self.mouse_tex_px();
+        self.open_menu_at(at);
+    }
+
     fn open_menu_at(&mut self, at: (f32, f32)) {
+        self.set_hover_link(None);
         let metrics = self.menu_metrics();
         self.menu = Some(Menu::open(self.menu_ctx(), at, &metrics, Instant::now()));
         self.damage();
@@ -868,6 +1278,7 @@ impl State {
 
     /// Keyboard open: anchor at the text cursor, first item highlighted.
     fn open_menu_at_cursor(&mut self) {
+        self.menu_link = None;
         let (col, row) = {
             let term = self.session().term.lock();
             let p = term.grid().cursor.point;
@@ -903,7 +1314,7 @@ impl State {
                 self.menu_drag = false;
                 self.swallow_release = false;
             }
-            (MouseButton::Right, ElementState::Pressed) => self.open_menu_at((x, y)),
+            (MouseButton::Right, ElementState::Pressed) => self.open_menu_at_mouse(),
             (_, ElementState::Pressed) => {
                 // The release that follows belongs to the menu too.
                 self.swallow_release = true;
@@ -934,6 +1345,15 @@ impl State {
         self.layout.cell_at(x, y)
     }
 
+    fn is_fullscreen(&self) -> bool {
+        self.window.fullscreen().is_some()
+    }
+
+    /// Bezel size: none in fullscreen, so the picture fills the screen.
+    fn overscan(&self) -> f32 {
+        if self.is_fullscreen() { 1.0 } else { OVERSCAN }
+    }
+
     /// Mouse position in screen-texture pixels, following the CRT warp.
     fn mouse_tex_px(&self) -> (f32, f32) {
         let (w, h) = self.renderer.size();
@@ -942,7 +1362,7 @@ impl State {
             self.mouse.y as f32 / h as f32,
         ];
         let t = if self.crt.enabled {
-            crt_map(uv, self.crt.curvature, OVERSCAN)
+            crt_map(uv, self.crt.curvature, self.overscan())
         } else {
             uv
         };
@@ -999,6 +1419,14 @@ impl State {
         };
         let pressed = state == ElementState::Pressed;
 
+        if self.saver.is_some() || (pressed && self.user_input()) {
+            // Dismissing click (and its release) doesn't reach the terminal.
+            if pressed {
+                self.user_input();
+            }
+            self.swallow_release = true;
+            return;
+        }
         if self.menu.is_some() {
             self.menu_mouse_button(button, state);
             return;
@@ -1017,12 +1445,23 @@ impl State {
                 (MouseButton::Middle, Hit::Tab(i)) => self.close_tab(i),
                 (MouseButton::Left, Hit::New) => self.new_tab(),
                 (MouseButton::Right, _) => {
-                    let at = self.mouse_tex_px();
-                    self.open_menu_at(at);
+                    self.open_menu_at_mouse();
                     return;
                 }
                 _ => {}
             }
+            self.swallow_release = true;
+            return;
+        }
+
+        // Ctrl+click opens a link (Ctrl+Shift+click inside mouse-aware apps).
+        if pressed
+            && button == MouseButton::Left
+            && self.mods.control_key()
+            && !self.reporting_mouse()
+            && let Some((_, url)) = self.link_under_mouse()
+        {
+            self.open_url(&url);
             self.swallow_release = true;
             return;
         }
@@ -1066,16 +1505,21 @@ impl State {
                 self.damage();
             }
             (MouseButton::Middle, ElementState::Pressed) => self.paste(),
-            (MouseButton::Right, ElementState::Pressed) => {
-                let at = self.mouse_tex_px();
-                self.open_menu_at(at);
-            }
+            (MouseButton::Right, ElementState::Pressed) => self.open_menu_at_mouse(),
             _ => {}
         }
     }
 
     fn on_mouse_move(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse = pos;
+        // A nudge isn't enough to end the screensaver; a real move is.
+        if let Some((_, _, at)) = &self.saver {
+            if (pos.x - at.x).hypot(pos.y - at.y) > 24.0 {
+                self.user_input();
+            }
+            return;
+        }
+        self.last_input = Instant::now();
         if self.menu.is_some() {
             let (x, y) = self.mouse_tex_px();
             let metrics = self.menu_metrics();
@@ -1095,6 +1539,7 @@ impl State {
             }
             return;
         }
+        self.update_hover_link();
         if self.held_button.is_some() || self.reporting_mouse() {
             let mode = *self.session().term.lock().mode();
             let (c, r, _) = self.mouse_cell();
@@ -1125,6 +1570,9 @@ impl State {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.user_input() {
+            return;
+        }
         if self.menu.is_some() {
             let steps = match delta {
                 MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
@@ -1181,6 +1629,7 @@ impl State {
         } else {
             term.scroll_display(Scroll::Delta(whole));
             drop(term);
+            self.update_hover_link();
             self.damage();
         }
     }
@@ -1236,6 +1685,13 @@ impl State {
                 session.write(fmt(size).into_bytes());
             }
             TermEvent::Bell => {
+                // Several bells at once (e.g. a pasted ^G run) beep once.
+                if self
+                    .bell_at
+                    .is_none_or(|t| t.elapsed() > Duration::from_millis(120))
+                {
+                    self.play(Sound::Bell);
+                }
                 if active {
                     self.bell_at = Some(Instant::now());
                     self.window.request_redraw();
@@ -1292,9 +1748,18 @@ impl State {
         };
 
         let blink_on = ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2);
-        let mut cells = {
+        let (cells, chars) = {
             let term = self.tabs[self.active].session.term.lock();
-            grid::build(
+            let matches = match self.search.as_mut() {
+                Some(s) => s.visible_matches(&term),
+                None => Vec::new(),
+            };
+            let marks = Marks {
+                matches: &matches,
+                current: self.search.as_ref().and_then(|s| s.current.as_ref()),
+                link: self.hover_link.as_ref().map(|l| &l.0),
+            };
+            let cells = grid::build(
                 &term,
                 &mut self.renderer.raster,
                 &self.palette,
@@ -1303,8 +1768,59 @@ impl State {
                     visible: blink_on || !self.focused,
                     focused: self.focused,
                 },
-            )
+                &marks,
+            );
+            let chars = (self.crt.burn_in > 0.0 && self.crt.enabled && self.saver.is_none())
+                .then(|| burn::screen_chars(&term));
+            (cells, chars)
         };
+        let mut cells = cells;
+        match chars {
+            Some((cols, rows, chars)) => {
+                let since = (now - self.burn_at).as_secs_f32();
+                if since >= 0.25 {
+                    self.burn.update(cols, rows, &chars, since);
+                    self.burn_at = now;
+                }
+                // Ghosts go under the live text.
+                let k = self.crt.burn_in * 0.25;
+                let ghosts = self
+                    .burn
+                    .ghosts(&chars, 0.03)
+                    .into_iter()
+                    .map(|(c, r, ch, w)| {
+                        let v = w * k;
+                        (c, r, ch, [v, v, v, 1.0])
+                    });
+                let mut under = Vec::new();
+                grid::draw_chars(ghosts, &mut self.renderer.raster, &self.layout, &mut under);
+                cells.fg.splice(0..0, under);
+            }
+            None => self.burn_at = now,
+        }
+        if let Some(s) = &self.search {
+            // Bottom row, unless the current match is there: then the top.
+            let offset = self.session().term.lock().grid().display_offset();
+            let last = self.layout.rows.saturating_sub(1);
+            let on_last = s
+                .current
+                .as_ref()
+                .and_then(|m| point_to_viewport(offset, *m.end()))
+                .is_some_and(|p| p.line >= last);
+            let row = if on_last {
+                self.screen.rows - self.layout.rows
+            } else {
+                self.screen.rows - 1
+            };
+            let text = search::bar_text(s, self.screen.cols);
+            grid::draw_find_bar(
+                &text,
+                row,
+                &mut self.renderer.raster,
+                &self.screen,
+                &mut cells,
+            );
+        }
         if self.show_tab_bar() {
             let bar = self.tab_bar();
             grid::draw_tab_bar(
@@ -1339,6 +1855,33 @@ impl State {
             );
         }
 
+        if let Some((saver, ..)) = self.saver.as_mut() {
+            saver.step(dt, self.screen.cols, self.screen.rows);
+            let glyphs = saver.glyphs().into_iter().map(|g| {
+                let v = g.bright;
+                (g.col, g.row, g.ch, [v, v, v, 1.0])
+            });
+            cells = grid::FrameCells {
+                bg: Vec::new(),
+                fg: Vec::new(),
+                clear: [0.0, 0.0, 0.0, 1.0],
+            };
+            grid::draw_chars(
+                glyphs,
+                &mut self.renderer.raster,
+                &self.screen,
+                &mut cells.fg,
+            );
+            swatches.clear();
+        }
+        if self
+            .degauss_at
+            .is_some_and(|t| now - t > Duration::from_secs_f32(1.8))
+        {
+            self.degauss_at = None;
+        }
+        let degauss = self.degauss_at.map_or(-1.0, |t| (now - t).as_secs_f32());
+
         let c = &self.crt;
         let decay = if c.enabled && c.persistence > 0.0 {
             (-dt / c.persistence).exp()
@@ -1354,7 +1897,7 @@ impl State {
             .bell_at
             .map_or(0.0, |t| (1.0 - (now - t).as_secs_f32() / 0.3).max(0.0));
         let (w, h) = self.renderer.size();
-        let ph = c.phosphor.rgb();
+        let ph = c.tint();
         let mut uniforms = CrtUniforms {
             a: [w as f32, h as f32, time, c.curvature],
             b: [c.scanlines, period, c.mask, c.bloom],
@@ -1367,7 +1910,12 @@ impl State {
             ],
             e: [ph[0], ph[1], ph[2], c.enabled as u32 as f32],
             f: [beam[0], beam[1], beam[2], bell],
-            g: [OVERSCAN, c.tube_curvature, 0.0, 0.0],
+            // Fullscreen: square glass, no bezel, no rounded corners.
+            g: if self.is_fullscreen() {
+                [1.0, 0.0, 0.0, degauss]
+            } else {
+                [OVERSCAN, c.tube_curvature, TUBE_CORNER, degauss]
+            },
             swatch: [[0.0; 4]; 4],
         };
         for (slot, r) in uniforms.swatch.iter_mut().zip(&swatches) {
@@ -1445,7 +1993,10 @@ impl ApplicationHandler<UserEvent> for App {
                 st.scale = scale_factor as f32;
                 st.set_font_px(st.font_px);
             }
-            WindowEvent::ModifiersChanged(m) => st.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                st.mods = m.state();
+                st.update_hover_link();
+            }
             WindowEvent::Focused(f) => {
                 st.focused = f;
                 st.send_focus(f);
@@ -1466,6 +2017,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(st) = self.state.as_mut()
+            && !st.screenshot_run
+        {
+            st.persist();
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(st) = self.state.as_mut() else {
             return;
@@ -1474,6 +2033,8 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        st.audio.idle(Instant::now());
+        st.check_saver(Instant::now());
         if st.animating() {
             event_loop.set_control_flow(ControlFlow::Wait);
             st.window.request_redraw();

@@ -104,7 +104,151 @@ pub struct Config {
     pub window: WindowConfig,
     pub shell: ShellConfig,
     pub crt: CrtConfig,
+    pub sound: SoundConfig,
+    pub screensaver: ScreensaverConfig,
+    /// Looks the user saved from the Presets menu.
+    #[serde(rename = "look")]
+    pub looks: Vec<Look>,
     pub scrollback: Scrollback,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SaverKind {
+    Off,
+    Starfield,
+    Rain,
+    Bounce,
+    Blank,
+}
+
+impl SaverKind {
+    pub const ALL: [SaverKind; 5] = [
+        SaverKind::Off,
+        SaverKind::Starfield,
+        SaverKind::Rain,
+        SaverKind::Bounce,
+        SaverKind::Blank,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SaverKind::Off => "off",
+            SaverKind::Starfield => "starfield",
+            SaverKind::Rain => "rain",
+            SaverKind::Bounce => "bounce",
+            SaverKind::Blank => "blank",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SaverKind::Off => "Off",
+            SaverKind::Starfield => "Starfield",
+            SaverKind::Rain => "Character rain",
+            SaverKind::Bounce => "Bouncing logo",
+            SaverKind::Blank => "Blank screen",
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ScreensaverConfig {
+    pub kind: SaverKind,
+    /// Minutes without keyboard or mouse input before it starts.
+    pub minutes: u32,
+}
+
+impl Default for ScreensaverConfig {
+    fn default() -> Self {
+        Self {
+            kind: SaverKind::Starfield,
+            minutes: 10,
+        }
+    }
+}
+
+/// A look saved by the user: a name plus the CRT settings.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Look {
+    pub name: String,
+    #[serde(flatten)]
+    pub crt: CrtConfig,
+}
+
+impl Look {
+    /// The look applied on top of `base`, keeping its non-visual switches.
+    pub fn apply(&self, base: &CrtConfig) -> CrtConfig {
+        CrtConfig {
+            enabled: true,
+            ..keep_switches(self.crt.clone(), base)
+        }
+    }
+
+    pub fn matches(&self, c: &CrtConfig) -> bool {
+        same_look(&self.apply(c), c)
+    }
+}
+
+/// `look` with `base`'s settings that aren't part of a look.
+fn keep_switches(look: CrtConfig, base: &CrtConfig) -> CrtConfig {
+    CrtConfig {
+        animate: base.animate,
+        power_on: base.power_on,
+        scanline_period: base.scanline_period,
+        bloom_spread: base.bloom_spread,
+        tube_curvature: base.tube_curvature,
+        burn_in: base.burn_in,
+        ..look
+    }
+}
+
+/// Same phosphor (and custom color) and every slider value.
+fn same_look(a: &CrtConfig, b: &CrtConfig) -> bool {
+    let close = |k: &Param| (k.get(a) - k.get(b)).abs() < 1e-4;
+    a.phosphor == b.phosphor
+        && b.enabled
+        && Param::ALL.iter().all(close)
+        && (a.phosphor != Phosphor::Custom || Param::COLOR.iter().all(close))
+}
+
+/// HSV (hue in degrees, saturation and value 0..1) to linear-ish RGB.
+pub fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r + m, g + m, b + m]
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SoundConfig {
+    /// Power on/off, bell and degauss sounds.
+    pub enabled: bool,
+    /// 0..1
+    pub volume: f32,
+    /// A click for every key typed.
+    pub key_clicks: bool,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 0.5,
+            key_clicks: false,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -184,26 +328,37 @@ pub enum Phosphor {
     Green,
     Amber,
     White,
+    /// Any hue, from `custom_hue` / `custom_saturation`.
+    Custom,
     Color,
 }
 
 impl Phosphor {
+    pub const ALL: [Phosphor; 5] = [
+        Phosphor::Green,
+        Phosphor::Amber,
+        Phosphor::White,
+        Phosphor::Custom,
+        Phosphor::Color,
+    ];
+
+    /// The fixed phosphors' tint; Custom's comes from `CrtConfig::tint`.
     pub fn rgb(self) -> [f32; 3] {
         match self {
             Phosphor::Green => [0.25, 1.0, 0.40],
             Phosphor::Amber => [1.0, 0.70, 0.10],
             Phosphor::White => [0.88, 0.93, 1.0],
-            Phosphor::Color => [1.0, 1.0, 1.0],
+            Phosphor::Custom | Phosphor::Color => [1.0, 1.0, 1.0],
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            Phosphor::Green => Phosphor::Amber,
-            Phosphor::Amber => Phosphor::White,
-            Phosphor::White => Phosphor::Color,
-            Phosphor::Color => Phosphor::Green,
-        }
+        let i = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
     }
 
     pub fn is_mono(self) -> bool {
@@ -216,6 +371,7 @@ impl Phosphor {
             Phosphor::Green => "green",
             Phosphor::Amber => "amber",
             Phosphor::White => "white",
+            Phosphor::Custom => "custom",
             Phosphor::Color => "color",
         }
     }
@@ -225,12 +381,13 @@ impl Phosphor {
             Phosphor::Green => "Green",
             Phosphor::Amber => "Amber",
             Phosphor::White => "White",
+            Phosphor::Custom => "Custom",
             Phosphor::Color => "Color",
         }
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct CrtConfig {
     pub phosphor: Phosphor,
@@ -259,6 +416,21 @@ pub struct CrtConfig {
     pub hum_bar: f32,
     pub glass: f32,
     pub brightness: f32,
+    /// Custom phosphor hue, degrees.
+    pub custom_hue: f32,
+    pub custom_saturation: f32,
+    /// How visibly long-static text burns into the screen (0 = off).
+    pub burn_in: f32,
+}
+
+impl CrtConfig {
+    /// The phosphor's tint, including a custom color.
+    pub fn tint(&self) -> [f32; 3] {
+        match self.phosphor {
+            Phosphor::Custom => hsv(self.custom_hue, self.custom_saturation, 1.0),
+            p => p.rgb(),
+        }
+    }
 }
 
 impl Default for CrtConfig {
@@ -283,6 +455,9 @@ impl Default for CrtConfig {
             hum_bar: 0.05,
             glass: 0.05,
             brightness: 1.2,
+            custom_hue: 190.0,
+            custom_saturation: 0.75,
+            burn_in: 0.0,
         }
     }
 }
@@ -302,9 +477,16 @@ pub enum Param {
     HumBar,
     Glass,
     Brightness,
+    BurnIn,
+    Hue,
+    Saturation,
 }
 
 impl Param {
+    /// The custom phosphor color's sliders (in the Phosphor menu).
+    pub const COLOR: [Param; 2] = [Param::Hue, Param::Saturation];
+
+    /// The Effects menu's sliders, which presets set (all but burn-in).
     pub const ALL: [Param; 12] = [
         Param::Curvature,
         Param::Scanlines,
@@ -335,6 +517,9 @@ impl Param {
             Param::HumBar => ("Hum bar", 0.0, 0.2, 0.01),
             Param::Glass => ("Glass", 0.0, 0.2, 0.01),
             Param::Brightness => ("Brightness", 0.6, 1.8, 0.05),
+            Param::BurnIn => ("Burn-in", 0.0, 1.0, 0.05),
+            Param::Hue => ("Hue", 0.0, 355.0, 5.0),
+            Param::Saturation => ("Saturation", 0.0, 1.0, 0.05),
         }
     }
 
@@ -352,6 +537,9 @@ impl Param {
             Param::HumBar => c.hum_bar,
             Param::Glass => c.glass,
             Param::Brightness => c.brightness,
+            Param::BurnIn => c.burn_in,
+            Param::Hue => c.custom_hue,
+            Param::Saturation => c.custom_saturation,
         }
     }
 
@@ -369,6 +557,9 @@ impl Param {
             Param::HumBar => &mut c.hum_bar,
             Param::Glass => &mut c.glass,
             Param::Brightness => &mut c.brightness,
+            Param::BurnIn => &mut c.burn_in,
+            Param::Hue => &mut c.custom_hue,
+            Param::Saturation => &mut c.custom_saturation,
         }
     }
 
@@ -419,15 +610,11 @@ impl Preset {
 
     /// The preset's look, keeping the user's non-visual switches.
     pub fn apply(self, base: &CrtConfig) -> CrtConfig {
-        let d = CrtConfig::default();
         let mut c = CrtConfig {
             enabled: true,
-            animate: base.animate,
-            power_on: base.power_on,
-            scanline_period: base.scanline_period,
-            bloom_spread: base.bloom_spread,
-            tube_curvature: base.tube_curvature,
-            ..d
+            custom_hue: base.custom_hue,
+            custom_saturation: base.custom_saturation,
+            ..keep_switches(CrtConfig::default(), base)
         };
         match self {
             Preset::GreenMono => {}
@@ -489,19 +676,64 @@ impl Preset {
 
     /// Whether `c` currently looks exactly like this preset.
     pub fn matches(self, c: &CrtConfig) -> bool {
-        let p = self.apply(c);
-        p.phosphor == c.phosphor
-            && c.enabled
-            && Param::ALL
-                .iter()
-                .all(|k| (k.get(&p) - k.get(c)).abs() < 1e-4)
+        same_look(&self.apply(c), c)
     }
 }
 
-/// Rewrite config text with the current look, keeping comments and every
-/// other setting the user wrote.
-pub fn update_config_text(existing: &str, crt: &CrtConfig, font_size: f32) -> Result<String> {
-    use toml_edit::{DocumentMut, Item, Table, Value};
+/// Everything retroTerm writes back to the config file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Persisted {
+    pub crt: CrtConfig,
+    pub sound: SoundConfig,
+    pub screensaver: ScreensaverConfig,
+    pub looks: Vec<Look>,
+    pub font_size: f32,
+    /// Text area in cells; `None` leaves the saved size alone.
+    pub window: Option<(u16, u16)>,
+}
+
+impl Persisted {
+    pub fn from_config(c: &Config) -> Self {
+        Persisted {
+            crt: c.crt.clone(),
+            sound: c.sound.clone(),
+            screensaver: c.screensaver.clone(),
+            looks: c.looks.clone(),
+            font_size: c.font.size,
+            window: Some((c.window.columns, c.window.rows)),
+        }
+    }
+}
+
+/// Config keys of the CRT look's numeric settings.
+fn look_numbers(crt: &CrtConfig) -> [(&'static str, f32); 15] {
+    [
+        ("curvature", crt.curvature),
+        ("scanlines", crt.scanlines),
+        ("mask", crt.mask),
+        ("bloom", crt.bloom),
+        ("persistence", crt.persistence),
+        ("chromatic", crt.chromatic),
+        ("vignette", crt.vignette),
+        ("flicker", crt.flicker),
+        ("noise", crt.noise),
+        ("hum_bar", crt.hum_bar),
+        ("glass", crt.glass),
+        ("brightness", crt.brightness),
+        ("custom_hue", crt.custom_hue),
+        ("custom_saturation", crt.custom_saturation),
+        ("burn_in", crt.burn_in),
+    ]
+}
+
+fn num(v: f32) -> toml_edit::Value {
+    toml_edit::Value::from(((v as f64) * 10_000.0).round() / 10_000.0)
+}
+
+/// Rewrite config text with the current settings, keeping comments and
+/// every other setting the user wrote.
+pub fn update_config_text(existing: &str, p: &Persisted) -> Result<String> {
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
     let mut doc: DocumentMut = existing.parse().context("config is not valid TOML")?;
 
     /// Set `table.key`, leaving lines whose value is unchanged untouched and
@@ -510,6 +742,7 @@ pub fn update_config_text(existing: &str, crt: &CrtConfig, font_size: f32) -> Re
         let same = |old: &Value| match (old, &new) {
             (Value::Float(a), Value::Float(b)) => (a.value() - b.value()).abs() < 1e-6,
             (Value::Integer(a), Value::Float(b)) => (*a.value() as f64 - b.value()).abs() < 1e-6,
+            (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
             (Value::Boolean(a), Value::Boolean(b)) => a.value() == b.value(),
             (Value::String(a), Value::String(b)) => a.value() == b.value(),
             _ => false,
@@ -524,47 +757,69 @@ pub fn update_config_text(existing: &str, crt: &CrtConfig, font_size: f32) -> Re
             None => table[key] = Item::Value(new),
         }
     }
-    let num = |v: f32| Value::from(((v as f64) * 10_000.0).round() / 10_000.0);
 
-    for name in ["font", "crt"] {
+    for name in ["font", "crt", "sound", "screensaver"] {
         if !doc.contains_table(name) {
             doc[name] = Item::Table(Table::new());
         }
     }
-    put(&mut doc["font"], "size", num(font_size));
+    put(&mut doc["font"], "size", num(p.font_size));
+    if let Some((columns, rows)) = p.window {
+        if !doc.contains_table("window") {
+            doc["window"] = Item::Table(Table::new());
+        }
+        put(&mut doc["window"], "columns", Value::from(columns as i64));
+        put(&mut doc["window"], "rows", Value::from(rows as i64));
+    }
 
+    let t = &mut doc["sound"];
+    put(t, "enabled", Value::from(p.sound.enabled));
+    put(t, "volume", num(p.sound.volume));
+    put(t, "key_clicks", Value::from(p.sound.key_clicks));
+
+    let t = &mut doc["screensaver"];
+    put(t, "kind", Value::from(p.screensaver.kind.name()));
+    put(t, "minutes", Value::from(p.screensaver.minutes as i64));
+
+    let crt = &p.crt;
     let t = &mut doc["crt"];
     put(t, "phosphor", Value::from(crt.phosphor.name()));
     put(t, "enabled", Value::from(crt.enabled));
     put(t, "animate", Value::from(crt.animate));
     put(t, "power_on", Value::from(crt.power_on));
-    for (key, v) in [
-        ("curvature", crt.curvature),
-        ("scanlines", crt.scanlines),
-        ("mask", crt.mask),
-        ("bloom", crt.bloom),
-        ("persistence", crt.persistence),
-        ("chromatic", crt.chromatic),
-        ("vignette", crt.vignette),
-        ("flicker", crt.flicker),
-        ("noise", crt.noise),
-        ("hum_bar", crt.hum_bar),
-        ("glass", crt.glass),
-        ("brightness", crt.brightness),
-    ] {
+    for (key, v) in look_numbers(crt) {
         put(t, key, num(v));
+    }
+
+    // Saved looks: rewritten wholesale, since they're only edited here.
+    if p.looks.is_empty() {
+        doc.remove("look");
+    } else {
+        let mut arr = ArrayOfTables::new();
+        for look in &p.looks {
+            let mut t = Table::new();
+            t["name"] = toml_edit::value(look.name.as_str());
+            t["phosphor"] = toml_edit::value(look.crt.phosphor.name());
+            for (key, v) in look_numbers(&look.crt) {
+                if key != "burn_in" {
+                    t[key] = Item::Value(num(v));
+                }
+            }
+            arr.push(t);
+        }
+        doc["look"] = Item::ArrayOfTables(arr);
     }
     Ok(doc.to_string())
 }
 
-/// Save the current look to `path`, creating it if needed.
-pub fn save(path: &Path, crt: &CrtConfig, font_size: f32) -> Result<()> {
+/// Save `p` to `path`, creating it if needed.
+pub fn save(path: &Path, p: &Persisted) -> Result<()> {
     let existing = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let text = update_config_text(&existing, crt, font_size)?;
+    let text = update_config_text(&existing, p)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -611,6 +866,7 @@ mod tests {
         assert_eq!(c.crt.phosphor, Phosphor::Green);
         assert_eq!(c.scrollback.0, 10_000);
         assert_eq!(c.window.columns, 100);
+        assert!(c.sound.enabled && !c.sound.key_clicks);
     }
 
     #[test]
@@ -671,7 +927,23 @@ mod tests {
             phosphor: Phosphor::Amber,
             ..CrtConfig::default()
         };
-        let after = update_config_text(before, &crt, 24.0).unwrap();
+        let snd = SoundConfig {
+            volume: 0.25,
+            key_clicks: true,
+            ..SoundConfig::default()
+        };
+        let saved = Persisted {
+            crt: crt.clone(),
+            sound: snd.clone(),
+            screensaver: ScreensaverConfig {
+                kind: SaverKind::Rain,
+                minutes: 5,
+            },
+            looks: Vec::new(),
+            font_size: 24.0,
+            window: Some((120, 40)),
+        };
+        let after = update_config_text(before, &saved).unwrap();
         assert!(after.contains("# my config"));
         assert!(after.contains("# I like lines"));
         assert!(after.contains("program = \"/bin/zsh\""));
@@ -680,18 +952,116 @@ mod tests {
         assert_eq!(parsed.crt.scanlines, 0.3);
         assert_eq!(parsed.crt.phosphor, Phosphor::Amber);
         assert_eq!(parsed.font.size, 24.0);
+        assert_eq!((parsed.window.columns, parsed.window.rows), (120, 40));
+        assert_eq!(parsed.sound, snd);
+        assert_eq!(parsed.screensaver, saved.screensaver);
+        assert!(!after.contains("[[look]]"));
         // An unchanged integer value is left exactly as written.
-        let kept = update_config_text("[font]\nsize = 22 # keep me\n", &crt, 22.0).unwrap();
+        let small = Persisted {
+            font_size: 22.0,
+            window: None,
+            ..saved.clone()
+        };
+        let kept = update_config_text("[font]\nsize = 22 # keep me\n", &small).unwrap();
         assert!(kept.contains("size = 22 # keep me"), "{kept}");
         // Saving into an empty file works too.
-        let fresh = Config::parse(&update_config_text("", &crt, 32.0).unwrap()).unwrap();
+        let fresh = Config::parse(&update_config_text("", &saved).unwrap()).unwrap();
         assert_eq!(fresh.crt.bloom, crt.bloom);
+    }
+
+    #[test]
+    fn looks_round_trip_and_match() {
+        let base = CrtConfig::default();
+        let mine = CrtConfig {
+            phosphor: Phosphor::Custom,
+            custom_hue: 300.0,
+            scanlines: 0.8,
+            ..base.clone()
+        };
+        let looks = vec![Look {
+            name: "My look 1".into(),
+            crt: mine.clone(),
+        }];
+        let saved = Persisted {
+            looks: looks.clone(),
+            ..Persisted::from_config(&Config::default())
+        };
+        let text = update_config_text("", &saved).unwrap();
+        let parsed = Config::parse(&text).unwrap();
+        assert_eq!(parsed.looks.len(), 1);
+        assert_eq!(parsed.looks[0].name, "My look 1");
+        let look = &parsed.looks[0];
+        let applied = look.apply(&base);
+        assert!(look.matches(&applied));
+        assert_eq!(applied.custom_hue, 300.0);
+        assert!(!look.matches(&base));
+        // A different custom hue is a different look.
+        let other = CrtConfig {
+            custom_hue: 120.0,
+            ..applied.clone()
+        };
+        assert!(!look.matches(&other));
+        // Removing every look removes the tables.
+        let cleared = Persisted {
+            looks: Vec::new(),
+            ..saved
+        };
+        assert!(
+            !update_config_text(&text, &cleared)
+                .unwrap()
+                .contains("look")
+        );
+    }
+
+    #[test]
+    fn custom_phosphor_and_hsv() {
+        assert_eq!(hsv(0.0, 1.0, 1.0), [1.0, 0.0, 0.0]);
+        assert_eq!(hsv(120.0, 1.0, 1.0), [0.0, 1.0, 0.0]);
+        assert_eq!(hsv(240.0, 0.0, 1.0), [1.0, 1.0, 1.0]);
+        let c = CrtConfig {
+            phosphor: Phosphor::Custom,
+            custom_hue: 240.0,
+            custom_saturation: 1.0,
+            ..CrtConfig::default()
+        };
+        assert_eq!(c.tint(), [0.0, 0.0, 1.0]);
+        let parsed = Config::parse("[crt]\nphosphor = \"custom\"\ncustom_hue = 30\n").unwrap();
+        assert_eq!(parsed.crt.phosphor, Phosphor::Custom);
+        assert_eq!(parsed.crt.custom_hue, 30.0);
+        assert_eq!(Phosphor::from_name("custom"), Some(Phosphor::Custom));
+        // Presets keep the custom color and burn-in.
+        let tuned = CrtConfig {
+            custom_hue: 33.0,
+            burn_in: 0.5,
+            ..c
+        };
+        let p = Preset::Crisp.apply(&tuned);
+        assert_eq!((p.custom_hue, p.burn_in), (33.0, 0.5));
+        assert!(Preset::Crisp.matches(&p));
+    }
+
+    #[test]
+    fn example_config_parses_to_defaults() {
+        let c = Config::parse(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(c.crt, CrtConfig::default());
+        assert_eq!(c.sound, SoundConfig::default());
+        assert_eq!(c.screensaver, ScreensaverConfig::default());
+        assert!(c.looks.is_empty());
+    }
+
+    #[test]
+    fn screensaver_parses() {
+        let c = Config::parse("[screensaver]\nkind = \"bounce\"\nminutes = 3\n").unwrap();
+        assert_eq!(c.screensaver.kind, SaverKind::Bounce);
+        assert_eq!(c.screensaver.minutes, 3);
+        assert_eq!(Config::default().screensaver.kind, SaverKind::Starfield);
+        assert!(Config::parse("[screensaver]\nkind = \"toasters\"\n").is_err());
     }
 
     #[test]
     fn phosphor_cycle_returns() {
         let mut p = Phosphor::Green;
-        for _ in 0..4 {
+        for _ in 0..Phosphor::ALL.len() {
             p = p.next();
         }
         assert_eq!(p, Phosphor::Green);

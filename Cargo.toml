@@ -9,6 +9,7 @@ alacritty_terminal = "0.26.0"
 anyhow = "1.0.105"
 arboard = "3.7.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }
+cpal = "0.18.2"
 dirs = "7.0.0"
 env_logger = "0.11.12"
 log = "0.4.35"
