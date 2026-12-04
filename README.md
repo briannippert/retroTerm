@@ -23,7 +23,25 @@ cargo run --release -- --phosphor amber
 cargo run --release -- -e htop
 ```
 
-The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr/share/fonts/pc/Px_IBM_VGA8.ttf`). If that isn't installed, retroTerm falls back to DejaVu Sans Mono. See `config.example.toml` for all settings. The config lives at `~/.config/retroterm/config.toml`.
+The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr/share/fonts/pc/Px_IBM_VGA8.ttf`). If that isn't installed, retroTerm falls back to DejaVu Sans Mono. See `config.example.toml` for all settings. The config lives at `~/.config/retroterm/config.toml` on Linux (see [Platforms](#platforms) for macOS and Windows).
+
+## Platforms
+
+retroTerm builds on Linux, macOS and Windows. Every push and merge request runs `.gitlab-ci.yml`, which builds and packages all three. Download the packages from each job's artifacts. Pushing a `vX.Y.Z` tag also uploads them to the package registry and creates a GitLab Release.
+
+The Linux and Windows jobs run in Docker. The Windows `.exe` is cross-compiled with mingw-w64 (`x86_64-pc-windows-gnu`). The macOS job runs on a runner tagged `macos`, and it installs rustup if the runner doesn't have it.
+
+| Platform | Package | Default font (if the VGA font isn't installed) | Config file |
+|---|---|---|---|
+| Linux | `.deb` and `.tar.gz` | DejaVu Sans Mono | `~/.config/retroterm/config.toml` |
+| macOS | universal `.dmg` (Apple Silicon + Intel) | Menlo | `~/Library/Application Support/retroterm/config.toml` |
+| Windows | `.zip` with `retroterm.exe` | Consolas | `%APPDATA%\retroterm\config.toml` |
+
+retroTerm uses `Px_IBM_VGA8.ttf` whenever it's installed: on macOS in `~/Library/Fonts` or `/Library/Fonts`, and on Windows in the system or per-user font folder.
+
+**macOS:** the app is ad-hoc signed but not notarized. The first time you open it, right-click `retroTerm.app` and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/retroTerm.app`. To build locally, run `packaging/macos/build-macos.sh` (needs `rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
+
+**Windows:** the release build has no console window, so `--help` output isn't visible there. To build on a Windows machine, run `packaging\windows\build-zip.ps1`. After changing the icon PNGs, regenerate `packaging/icons/retroterm.ico` with `packaging/make-ico.py packaging/icons/retroterm.ico packaging/icons/retroterm-{16,24,32,48,64,256}.png`.
 
 ## Install as a .deb
 

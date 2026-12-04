@@ -4,23 +4,98 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 /// Fonts tried, in order, when the config doesn't name one.
-const DEFAULT_FONTS: &[&str] = &[
-    "/usr/share/fonts/pc/Px_IBM_VGA8.ttf",
-    "/usr/share/fonts/pc/Px_IBM_VGA9.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-];
+#[cfg(not(any(target_os = "macos", windows)))]
+fn default_fonts() -> Vec<PathBuf> {
+    paths(&[
+        "/usr/share/fonts/pc/Px_IBM_VGA8.ttf",
+        "/usr/share/fonts/pc/Px_IBM_VGA9.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ])
+}
 
 /// Fallback fonts, tried in order, for characters the primary font lacks.
-const DEFAULT_FALLBACKS: &[&str] = &[
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
-];
+#[cfg(not(any(target_os = "macos", windows)))]
+fn default_fallbacks() -> Vec<PathBuf> {
+    paths(&[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    ])
+}
+
+#[cfg(target_os = "macos")]
+fn default_fonts() -> Vec<PathBuf> {
+    // A user-installed VGA font wins, then the system monospace fonts.
+    let mut dirs: Vec<PathBuf> = dirs::home_dir()
+        .map(|h| h.join("Library/Fonts"))
+        .into_iter()
+        .collect();
+    dirs.push("/Library/Fonts".into());
+    let mut out: Vec<PathBuf> = ["Px_IBM_VGA8.ttf", "Px_IBM_VGA9.ttf"]
+        .iter()
+        .flat_map(|f| dirs.iter().map(move |d| d.join(f)))
+        .collect();
+    out.extend(paths(&[
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Monaco.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    ]));
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn default_fallbacks() -> Vec<PathBuf> {
+    paths(&[
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ])
+}
+
+/// The system font directory and the per-user one.
+#[cfg(windows)]
+fn windows_font_dirs() -> [PathBuf; 2] {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    let user = dirs::data_local_dir()
+        .unwrap_or_default()
+        .join(r"Microsoft\Windows\Fonts");
+    [PathBuf::from(windir).join("Fonts"), user]
+}
+
+#[cfg(windows)]
+fn default_fonts() -> Vec<PathBuf> {
+    let [system, user] = windows_font_dirs();
+    let mut out: Vec<PathBuf> = ["Px_IBM_VGA8.ttf", "Px_IBM_VGA9.ttf"]
+        .iter()
+        .flat_map(|f| [user.join(f), system.join(f)])
+        .collect();
+    out.extend(
+        ["consola.ttf", "lucon.ttf", "cour.ttf"]
+            .iter()
+            .map(|f| system.join(f)),
+    );
+    out
+}
+
+#[cfg(windows)]
+fn default_fallbacks() -> Vec<PathBuf> {
+    let [system, _] = windows_font_dirs();
+    ["consola.ttf", "seguisym.ttf", "segoeui.ttf", "arial.ttf"]
+        .iter()
+        .map(|f| system.join(f))
+        .collect()
+}
+
+#[allow(dead_code)]
+fn paths(list: &[&str]) -> Vec<PathBuf> {
+    list.iter().map(PathBuf::from).collect()
+}
 
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -66,7 +141,7 @@ impl FontConfig {
         self.path
             .clone()
             .filter(|p| p.exists())
-            .or_else(|| first_existing(DEFAULT_FONTS))
+            .or_else(|| default_fonts().into_iter().find(|p| p.exists()))
     }
 
     /// The configured fallback (if any) followed by the default chain.
@@ -74,14 +149,10 @@ impl FontConfig {
         self.fallback
             .iter()
             .cloned()
-            .chain(DEFAULT_FALLBACKS.iter().map(PathBuf::from))
+            .chain(default_fallbacks())
             .filter(|p| p.exists())
             .collect()
     }
-}
-
-fn first_existing(list: &[&str]) -> Option<PathBuf> {
-    list.iter().map(PathBuf::from).find(|p| p.exists())
 }
 
 #[derive(Deserialize, Clone, Debug)]

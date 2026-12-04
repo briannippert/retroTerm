@@ -19,3 +19,6 @@ toml = "1.2.3"
 toml_edit = "0.25.21"
 wgpu = "30.0.2"
 winit = "0.30.13"
+
+[build-dependencies]
+winresource = "0.1"

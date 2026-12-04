@@ -1,3 +1,6 @@
+// Release builds on Windows are GUI apps: no console window behind the terminal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod config;
 mod input;
@@ -20,7 +23,8 @@ USAGE:
     retroterm [OPTIONS] [-e PROGRAM [ARGS...]]
 
 OPTIONS:
-    -c, --config PATH      Config file (default: ~/.config/retroterm/config.toml)
+    -c, --config PATH      Config file (default: retroterm/config.toml in
+                           ~/.config, ~/Library/Application Support or %APPDATA%)
     -p, --phosphor NAME    green | amber | white | color
         --no-effects       Start with CRT effects disabled
     -e, --command PROG...  Run PROG (and remaining args) instead of the shell

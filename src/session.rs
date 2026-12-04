@@ -83,6 +83,9 @@ impl Session {
             working_directory: None,
             drain_on_exit: true,
             env,
+            // Quote `-e` arguments by C runtime rules, as Alacritty does.
+            #[cfg(windows)]
+            escape_args: true,
         };
 
         let term_cfg = term::Config {
