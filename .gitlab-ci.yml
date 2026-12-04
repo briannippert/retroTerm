@@ -5,6 +5,7 @@
 #   windows   cross-compiled with mingw-w64, .zip  docker runner (untagged)
 #   macos     test, universal .app in a .dmg      Mac shell runner (tag: macos)
 #   release   upload packages, create the Release (tags only)
+#   pages     project website from docs/ (default branch only)
 #
 # Versions: packaging/ci-version.sh stamps MAJOR.MINOR.<pipeline number> into
 # Cargo.toml before each build (or X.Y.Z from a vX.Y.Z tag), so every
@@ -143,3 +144,17 @@ release:
     - |
       curl --fail -sS -H "JOB-TOKEN: $CI_JOB_TOKEN" -H "Content-Type: application/json" \
         --data @release.json "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
+
+# GitLab Pages: the project website, built from docs/ on the default branch.
+# Links in docs/index.html use @PROJECT_URL@, filled in here.
+pages:
+  stage: build
+  image: alpine:3
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [docs/**/*, .gitlab-ci.yml]
+  script:
+    - rm -rf public && cp -r docs public
+    - sed -i "s|@PROJECT_URL@|$CI_PROJECT_URL|g" public/index.html
+  artifacts:
+    paths: [public]

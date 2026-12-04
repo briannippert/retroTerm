@@ -21,13 +21,13 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::burn::{self, BurnIn};
 use crate::config::{
-    self, Config, CrtConfig, Look, Param, Persisted, Phosphor, SaverKind, ScreensaverConfig,
-    ShellConfig, SoundConfig,
+    self, Config, CrtConfig, Look, MaskType, Param, Persisted, Phosphor, SaverKind,
+    ScreensaverConfig, ShellConfig, SoundConfig, TubeShape,
 };
 use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
 use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
 use crate::render::atlas::FontRaster;
-use crate::render::crt::CrtUniforms;
+use crate::render::crt::{CrtUniforms, PersistUniforms};
 use crate::render::grid::{self, CursorStyle, Marks, Palette};
 use crate::render::{Layout, OVERSCAN, Renderer, crt_map};
 use crate::saver::Saver;
@@ -38,6 +38,8 @@ use crate::tabs::{self, Hit};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BLINK: Duration = Duration::from_millis(530);
+/// How long settings must sit unchanged before they're saved.
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 const POWER_ON_SECS: f32 = 0.9;
 pub(crate) const POWER_OFF_SECS: f32 = 0.75;
 /// Tube corner radius, as a fraction of the window's shorter side.
@@ -198,6 +200,10 @@ struct State {
     /// The look and window size as of startup or the last save; on exit,
     /// anything that differs is written back so the next launch resumes it.
     saved: Persisted,
+    /// When settings first differed from `saved`; autosave runs shortly after.
+    unsaved_since: Option<Instant>,
+    /// The unsaved settings `unsaved_since` refers to.
+    pending: Option<Persisted>,
     swallow_release: bool,
     click_count: u8,
     last_click: Option<(Instant, (usize, usize))>,
@@ -207,6 +213,8 @@ struct State {
     clipboard: Option<arboard::Clipboard>,
     start: Instant,
     last_frame: Instant,
+    /// Frames drawn, for the beam simulation's subframe.
+    frames: u64,
     last_damage: Instant,
     blink_epoch: Instant,
     power_on_at: Option<Instant>,
@@ -218,6 +226,8 @@ struct State {
     /// Started for a screenshot: stays set after the capture, so the run
     /// never saves settings, plays sound or starts the screensaver.
     screenshot_run: bool,
+    /// RETROTERM_BENCH: frame-time benchmark, then exit.
+    bench: Option<Bench>,
 }
 
 impl App {
@@ -323,6 +333,8 @@ impl App {
             toast: None,
             config_path: self.config_path.clone(),
             saved: Persisted::from_config(&self.cfg),
+            unsaved_since: None,
+            pending: None,
             swallow_release: false,
             click_count: 0,
             last_click: None,
@@ -332,6 +344,7 @@ impl App {
             clipboard,
             start: now,
             last_frame: now,
+            frames: 0,
             last_damage: now,
             blink_epoch: now,
             power_on_at: (self.cfg.crt.power_on && self.cfg.crt.enabled).then_some(now),
@@ -339,6 +352,7 @@ impl App {
             bell_at: None,
             exit_now: false,
             screenshot_run: std::env::var_os("RETROTERM_SCREENSHOT").is_some(),
+            bench: Bench::from_env(now),
             screenshot: std::env::var_os("RETROTERM_SCREENSHOT").map(|p| {
                 let delay = std::env::var("RETROTERM_SCREENSHOT_DELAY")
                     .ok()
@@ -577,6 +591,7 @@ impl State {
     fn animating(&self) -> bool {
         let now = Instant::now();
         (self.crt.enabled && self.crt.animate)
+            || self.beam_subframes() >= 2
             || self
                 .power_on_at
                 .is_some_and(|t| now - t < Duration::from_secs_f32(POWER_ON_SECS))
@@ -586,6 +601,7 @@ impl State {
                 .is_some_and(|t| now - t < Duration::from_millis(300))
             || now - self.last_damage < SETTLE
             || self.screenshot.is_some()
+            || self.bench.is_some()
             || self.toast.is_some()
             || self.menu.as_ref().is_some_and(|m| m.animating(now))
             || self.degauss_at.is_some()
@@ -809,6 +825,9 @@ impl State {
             }
             Action::ToggleAnimate => self.crt.animate = !self.crt.animate,
             Action::TogglePowerOn => self.crt.power_on = !self.crt.power_on,
+            Action::MaskType(m) => self.crt.mask_type = m,
+            Action::TubeShape(t) => self.crt.tube_shape = t,
+            Action::ToggleBeamSim => self.crt.beam_sim = !self.crt.beam_sim,
             Action::ResetEffects => {
                 self.crt = CrtConfig {
                     phosphor: self.crt.phosphor,
@@ -902,6 +921,9 @@ impl State {
                 | Action::ToggleEffects
                 | Action::ToggleAnimate
                 | Action::TogglePowerOn
+                | Action::MaskType(_)
+                | Action::TubeShape(_)
+                | Action::ToggleBeamSim
                 | Action::ResetEffects
                 | Action::FontLarger
                 | Action::FontSmaller
@@ -1165,9 +1187,13 @@ impl State {
         }
     }
 
-    fn write_snapshot(&mut self, path: &std::path::Path) -> Result<()> {
+    /// Write the current settings. With `only_changed`, only settings that
+    /// differ from what this window last loaded or saved are written.
+    fn write_snapshot(&mut self, path: &std::path::Path, only_changed: bool) -> Result<()> {
         let now = self.snapshot();
-        config::save(path, &now)?;
+        config::save(path, &now, only_changed.then_some(&self.saved))?;
+        self.unsaved_since = None;
+        self.pending = None;
         self.saved = Persisted {
             window: now.window.or(self.saved.window),
             ..now
@@ -1175,23 +1201,55 @@ impl State {
         Ok(())
     }
 
-    /// On exit: write back whatever changed since startup, so the next
-    /// launch looks the same. Untouched settings (including one-off CLI
-    /// overrides like `--phosphor`) are left alone.
-    fn persist(&mut self) {
-        let Some(path) = self.config_path.clone() else {
-            return;
-        };
+    /// Whether any setting differs from what was last loaded or saved.
+    fn settings_changed(&self) -> bool {
         let mut now = self.snapshot();
         if now.window.is_none() {
             now.window = self.saved.window;
         }
-        if now == self.saved {
+        now != self.saved
+    }
+
+    /// Write back whatever changed, so the next launch looks the same.
+    /// Untouched settings (including one-off CLI overrides like
+    /// `--phosphor`) are left alone.
+    fn persist(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if !self.settings_changed() {
+            self.unsaved_since = None;
             return;
         }
-        if let Err(e) = self.write_snapshot(&path) {
-            log::error!("saving state on exit: {e:#}");
+        if let Err(e) = self.write_snapshot(&path, true) {
+            log::error!("saving settings: {e:#}");
         }
+    }
+
+    /// Save changed settings once they've been left alone for a moment, so
+    /// they survive a crash or kill and other windows see them. Returns when
+    /// to check again, if a save is pending.
+    fn autosave(&mut self, now: Instant) -> Option<Instant> {
+        if self.screenshot_run || self.config_path.is_none() {
+            return None;
+        }
+        if !self.settings_changed() {
+            self.unsaved_since = None;
+            self.pending = None;
+            return None;
+        }
+        // Restart the wait on every change, so a slider drag saves once.
+        let snap = self.snapshot();
+        if self.pending.as_ref() != Some(&snap) {
+            self.pending = Some(snap);
+            self.unsaved_since = Some(now);
+        }
+        let due = self.unsaved_since.unwrap_or(now) + AUTOSAVE_DELAY;
+        if now >= due {
+            self.persist();
+            return None;
+        }
+        Some(due)
     }
 
     fn save_settings(&mut self) {
@@ -1199,7 +1257,7 @@ impl State {
             self.toast("No config directory found".into());
             return;
         };
-        match self.write_snapshot(&path) {
+        match self.write_snapshot(&path, false) {
             Ok(()) => {
                 let shown = match dirs::home_dir()
                     .and_then(|h| path.strip_prefix(h).ok().map(|p| p.to_path_buf()))
@@ -1259,6 +1317,7 @@ impl State {
             sound: self.sound.clone(),
             screensaver: self.screensaver.clone(),
             looks: self.looks.clone(),
+            fast_display: self.refresh_hz().is_some_and(|hz| hz >= 100.0),
         }
     }
 
@@ -1345,6 +1404,27 @@ impl State {
         self.layout.cell_at(x, y)
     }
 
+    /// Display refresh rate in Hz, if the monitor reports one.
+    fn refresh_hz(&self) -> Option<f32> {
+        self.window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|mhz| mhz as f32 / 1000.0)
+    }
+
+    /// Subframes per 60 Hz frame for the beam simulation, or 0 when it's
+    /// off or the display is too slow for it.
+    fn beam_subframes(&self) -> u32 {
+        let c = &self.crt;
+        if !(c.enabled && c.beam_sim) || self.screenshot_run {
+            return 0;
+        }
+        match self.refresh_hz() {
+            Some(hz) if hz >= 100.0 => (hz / 60.0).round() as u32,
+            _ => 0,
+        }
+    }
+
     fn is_fullscreen(&self) -> bool {
         self.window.fullscreen().is_some()
     }
@@ -1362,7 +1442,12 @@ impl State {
             self.mouse.y as f32 / h as f32,
         ];
         let t = if self.crt.enabled {
-            crt_map(uv, self.crt.curvature, self.overscan())
+            crt_map(
+                uv,
+                self.crt.curvature,
+                self.overscan(),
+                self.crt.tube_shape == TubeShape::Cylindrical,
+            )
         } else {
             uv
         };
@@ -1729,6 +1814,12 @@ impl State {
 
     fn draw(&mut self) {
         let now = Instant::now();
+        if let Some(b) = self.bench.as_mut()
+            && b.frame(now, now - self.last_frame)
+        {
+            self.bench = None;
+            self.exit_now = true;
+        }
         let dt = (now - self.last_frame).as_secs_f32().min(0.25);
         self.last_frame = now;
         let time = (now - self.start).as_secs_f32();
@@ -1883,19 +1974,31 @@ impl State {
         let degauss = self.degauss_at.map_or(-1.0, |t| (now - t).as_secs_f32());
 
         let c = &self.crt;
-        let decay = if c.enabled && c.persistence > 0.0 {
-            (-dt / c.persistence).exp()
-        } else {
-            0.0
-        };
+        let persist = phosphor_decay(c, dt);
+        // Scanlines line up with the font's pixel rows: one per row (or per
+        // 2, 4 rows) so each is at least 3 physical px tall.
         let period = if c.scanline_period > 0.0 {
             c.scanline_period * self.scale
         } else {
-            (self.layout.cell_h / 8.0).max(2.0)
+            let ch = self.layout.cell_h;
+            [16.0, 8.0, 4.0, 2.0]
+                .into_iter()
+                .map(|n| ch / n)
+                .find(|&p| p >= 3.0)
+                .unwrap_or(ch)
+                .max(2.0)
         };
         let bell = self
             .bell_at
             .map_or(0.0, |t| (1.0 - (now - t).as_secs_f32() / 0.3).max(0.0));
+        let subframes = self.beam_subframes();
+        let flicker = if c.animate { c.flicker } else { 0.0 };
+        self.frames = self.frames.wrapping_add(1);
+        let subframe = if subframes >= 2 {
+            (self.frames % subframes as u64) as f32
+        } else {
+            0.0
+        };
         let (w, h) = self.renderer.size();
         let ph = c.tint();
         let mut uniforms = CrtUniforms {
@@ -1916,6 +2019,25 @@ impl State {
             } else {
                 [OVERSCAN, c.tube_curvature, TUBE_CORNER, degauss]
             },
+            h: [
+                self.layout.origin_y,
+                match c.mask_type {
+                    MaskType::Grille => 0.0,
+                    MaskType::Slot => 1.0,
+                    MaskType::Shadow => 2.0,
+                },
+                (c.tube_shape == TubeShape::Cylindrical) as u32 as f32,
+                self.scale,
+            ],
+            i: [
+                subframes as f32,
+                subframe,
+                // Mains flicker and the brightness slider (a perceptual
+                // control, so it scales linear light by its 2.2 power).
+                (1.0 - flicker * (0.5 + 0.5 * (time * 93.0 + (time * 13.0).sin() * 2.0).sin()))
+                    * c.brightness.powf(2.2),
+                self.renderer.srgb_output() as u32 as f32,
+            ],
             swatch: [[0.0; 4]; 4],
         };
         for (slot, r) in uniforms.swatch.iter_mut().zip(&swatches) {
@@ -1935,13 +2057,80 @@ impl State {
         if capturing {
             self.renderer.capture = self.screenshot.as_ref().map(|(_, p)| p.clone());
         }
-        let presented = self
-            .renderer
-            .render(&cells, decay, c.bloom_spread * self.scale, &uniforms);
+        let presented = self.renderer.render(
+            &cells,
+            &persist,
+            c.bloom_spread * self.scale,
+            c.enabled && c.bloom > 0.0,
+            &uniforms,
+        );
         if capturing && presented {
             self.screenshot = None;
             self.exit_now = true;
         }
+    }
+}
+
+/// `RETROTERM_BENCH=SECS`: with vsync off, time every frame for SECS seconds
+/// (after a 2 s warm-up that skips the power-on animation), print the
+/// statistics to stderr and exit.
+struct Bench {
+    start: Instant,
+    secs: f32,
+    times: Vec<f32>,
+}
+
+impl Bench {
+    const WARMUP: Duration = Duration::from_secs(2);
+
+    fn from_env(now: Instant) -> Option<Self> {
+        let secs = std::env::var("RETROTERM_BENCH").ok()?.parse::<f32>().ok()?;
+        Some(Bench {
+            start: now + Self::WARMUP,
+            secs: secs.max(1.0),
+            times: Vec::new(),
+        })
+    }
+
+    /// Record one frame interval; true when the run is over.
+    fn frame(&mut self, now: Instant, interval: Duration) -> bool {
+        if now < self.start {
+            return false;
+        }
+        self.times.push(interval.as_secs_f32() * 1000.0);
+        if (now - self.start).as_secs_f32() < self.secs {
+            return false;
+        }
+        let mut t = self.times.clone();
+        t.sort_by(f32::total_cmp);
+        let pct = |p: f32| t[((t.len() - 1) as f32 * p).round() as usize];
+        let mean = t.iter().sum::<f32>() / t.len() as f32;
+        eprintln!(
+            "bench: {} frames, mean {mean:.2} ms ({:.0} fps), p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+            t.len(),
+            1000.0 / mean,
+            pct(0.5),
+            pct(0.95),
+            pct(0.99),
+        );
+        true
+    }
+}
+
+/// Persistence settings for this frame. Each phosphor fades along its own
+/// curve: amber has a long tail, white a short one, and on a color tube red
+/// lingers longest and blue fades first.
+fn phosphor_decay(c: &CrtConfig, dt: f32) -> PersistUniforms {
+    let (tail, rgb) = match c.phosphor {
+        Phosphor::Green | Phosphor::Custom => (0.25, [1.0, 1.0, 1.0]),
+        Phosphor::Amber => (0.45, [1.0, 1.0, 1.0]),
+        Phosphor::White => (0.15, [1.0, 1.0, 1.0]),
+        Phosphor::Color => (0.10, [1.0, 0.6, 0.3]),
+    };
+    let on = c.enabled && c.persistence > 0.0;
+    PersistUniforms {
+        a: [dt, c.persistence, tail, on as u32 as f32],
+        b: [rgb[0], rgb[1], rgb[2], 0.0],
     }
 }
 
@@ -2035,14 +2224,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
         st.audio.idle(Instant::now());
         st.check_saver(Instant::now());
+        let save_due = st.autosave(Instant::now());
         if st.animating() {
             event_loop.set_control_flow(ControlFlow::Wait);
             st.window.request_redraw();
         } else {
-            // Idle: wake only for the next cursor blink.
+            // Idle: wake only for the next cursor blink or a pending save.
             let since = Instant::now() - st.blink_epoch;
             let n = since.as_millis() / BLINK.as_millis() + 1;
-            let next = st.blink_epoch + BLINK * n as u32;
+            let mut next = st.blink_epoch + BLINK * n as u32;
+            if let Some(due) = save_due {
+                next = next.min(due);
+            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
         }
     }

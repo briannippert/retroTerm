@@ -200,6 +200,9 @@ fn keep_switches(look: CrtConfig, base: &CrtConfig) -> CrtConfig {
         bloom_spread: base.bloom_spread,
         tube_curvature: base.tube_curvature,
         burn_in: base.burn_in,
+        mask_type: base.mask_type,
+        tube_shape: base.tube_shape,
+        beam_sim: base.beam_sim,
         ..look
     }
 }
@@ -387,6 +390,69 @@ impl Phosphor {
     }
 }
 
+/// The color tube's phosphor mask. Monochrome tubes have none: their
+/// phosphor is one continuous coating.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MaskType {
+    /// Vertical stripes (Trinitron, Diamondtron).
+    #[default]
+    Grille,
+    /// Stripes broken into staggered slots (most TVs).
+    Slot,
+    /// Round dot triads in a delta pattern (most PC monitors).
+    Shadow,
+}
+
+impl MaskType {
+    pub const ALL: [MaskType; 3] = [MaskType::Grille, MaskType::Slot, MaskType::Shadow];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MaskType::Grille => "grille",
+            MaskType::Slot => "slot",
+            MaskType::Shadow => "shadow",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MaskType::Grille => "Aperture grille",
+            MaskType::Slot => "Slot mask",
+            MaskType::Shadow => "Shadow mask",
+        }
+    }
+}
+
+/// The shape of the glass.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TubeShape {
+    /// Curved both ways, like most tubes.
+    #[default]
+    Spherical,
+    /// Curved left to right only, flat top to bottom (Trinitron).
+    Cylindrical,
+}
+
+impl TubeShape {
+    pub const ALL: [TubeShape; 2] = [TubeShape::Spherical, TubeShape::Cylindrical];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TubeShape::Spherical => "spherical",
+            TubeShape::Cylindrical => "cylindrical",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TubeShape::Spherical => "Spherical tube",
+            TubeShape::Cylindrical => "Flat-vertical tube",
+        }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct CrtConfig {
@@ -421,6 +487,11 @@ pub struct CrtConfig {
     pub custom_saturation: f32,
     /// How visibly long-static text burns into the screen (0 = off).
     pub burn_in: f32,
+    /// The color phosphor's mask pattern.
+    pub mask_type: MaskType,
+    pub tube_shape: TubeShape,
+    /// On 120 Hz+ displays, draw the picture as a rolling 60 Hz beam scan.
+    pub beam_sim: bool,
 }
 
 impl CrtConfig {
@@ -458,6 +529,9 @@ impl Default for CrtConfig {
             custom_hue: 190.0,
             custom_saturation: 0.75,
             burn_in: 0.0,
+            mask_type: MaskType::Grille,
+            tube_shape: TubeShape::Spherical,
+            beam_sim: false,
         }
     }
 }
@@ -510,7 +584,7 @@ impl Param {
             Param::Mask => ("Mask", 0.0, 0.6, 0.05),
             Param::Glow => ("Glow", 0.0, 1.5, 0.05),
             Param::Afterglow => ("Afterglow", 0.0, 0.3, 0.01),
-            Param::Fringe => ("Color fringe", 0.0, 4.0, 0.2),
+            Param::Fringe => ("Convergence", 0.0, 4.0, 0.2),
             Param::Vignette => ("Vignette", 0.0, 1.0, 0.05),
             Param::Flicker => ("Flicker", 0.0, 0.1, 0.005),
             Param::Noise => ("Noise", 0.0, 0.15, 0.005),
@@ -731,8 +805,14 @@ fn num(v: f32) -> toml_edit::Value {
 }
 
 /// Rewrite config text with the current settings, keeping comments and
-/// every other setting the user wrote.
-pub fn update_config_text(existing: &str, p: &Persisted) -> Result<String> {
+/// every other setting the user wrote. With `base` (what this process last
+/// loaded or saved), only settings that differ from it are written, so a
+/// second window doesn't clobber changes it never made.
+pub fn update_config_text(
+    existing: &str,
+    p: &Persisted,
+    base: Option<&Persisted>,
+) -> Result<String> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
     let mut doc: DocumentMut = existing.parse().context("config is not valid TOML")?;
 
@@ -763,8 +843,12 @@ pub fn update_config_text(existing: &str, p: &Persisted) -> Result<String> {
             doc[name] = Item::Table(Table::new());
         }
     }
-    put(&mut doc["font"], "size", num(p.font_size));
-    if let Some((columns, rows)) = p.window {
+    if base.is_none_or(|b| b.font_size != p.font_size) {
+        put(&mut doc["font"], "size", num(p.font_size));
+    }
+    if let Some((columns, rows)) = p.window
+        && base.is_none_or(|b| b.window != p.window)
+    {
         if !doc.contains_table("window") {
             doc["window"] = Item::Table(Table::new());
         }
@@ -772,27 +856,108 @@ pub fn update_config_text(existing: &str, p: &Persisted) -> Result<String> {
         put(&mut doc["window"], "rows", Value::from(rows as i64));
     }
 
+    // Write `key` only if it changed since `base`.
+    fn put_if<T: PartialEq>(table: &mut Item, key: &str, now: T, then: Option<T>, v: Value) {
+        if then.is_none_or(|t| t != now) {
+            put(table, key, v);
+        }
+    }
+
+    let (s, bs) = (&p.sound, base.map(|b| &b.sound));
     let t = &mut doc["sound"];
-    put(t, "enabled", Value::from(p.sound.enabled));
-    put(t, "volume", num(p.sound.volume));
-    put(t, "key_clicks", Value::from(p.sound.key_clicks));
+    put_if(
+        t,
+        "enabled",
+        s.enabled,
+        bs.map(|b| b.enabled),
+        Value::from(s.enabled),
+    );
+    put_if(t, "volume", s.volume, bs.map(|b| b.volume), num(s.volume));
+    put_if(
+        t,
+        "key_clicks",
+        s.key_clicks,
+        bs.map(|b| b.key_clicks),
+        Value::from(s.key_clicks),
+    );
 
+    let (s, bs) = (&p.screensaver, base.map(|b| &b.screensaver));
     let t = &mut doc["screensaver"];
-    put(t, "kind", Value::from(p.screensaver.kind.name()));
-    put(t, "minutes", Value::from(p.screensaver.minutes as i64));
+    put_if(
+        t,
+        "kind",
+        s.kind,
+        bs.map(|b| b.kind),
+        Value::from(s.kind.name()),
+    );
+    put_if(
+        t,
+        "minutes",
+        s.minutes,
+        bs.map(|b| b.minutes),
+        Value::from(s.minutes as i64),
+    );
 
-    let crt = &p.crt;
+    let (crt, bc) = (&p.crt, base.map(|b| &b.crt));
     let t = &mut doc["crt"];
-    put(t, "phosphor", Value::from(crt.phosphor.name()));
-    put(t, "enabled", Value::from(crt.enabled));
-    put(t, "animate", Value::from(crt.animate));
-    put(t, "power_on", Value::from(crt.power_on));
-    for (key, v) in look_numbers(crt) {
-        put(t, key, num(v));
+    put_if(
+        t,
+        "phosphor",
+        crt.phosphor,
+        bc.map(|b| b.phosphor),
+        Value::from(crt.phosphor.name()),
+    );
+    put_if(
+        t,
+        "enabled",
+        crt.enabled,
+        bc.map(|b| b.enabled),
+        Value::from(crt.enabled),
+    );
+    put_if(
+        t,
+        "animate",
+        crt.animate,
+        bc.map(|b| b.animate),
+        Value::from(crt.animate),
+    );
+    put_if(
+        t,
+        "power_on",
+        crt.power_on,
+        bc.map(|b| b.power_on),
+        Value::from(crt.power_on),
+    );
+    put_if(
+        t,
+        "mask_type",
+        crt.mask_type,
+        bc.map(|b| b.mask_type),
+        Value::from(crt.mask_type.name()),
+    );
+    put_if(
+        t,
+        "tube_shape",
+        crt.tube_shape,
+        bc.map(|b| b.tube_shape),
+        Value::from(crt.tube_shape.name()),
+    );
+    put_if(
+        t,
+        "beam_sim",
+        crt.beam_sim,
+        bc.map(|b| b.beam_sim),
+        Value::from(crt.beam_sim),
+    );
+    let then = bc.map(look_numbers);
+    for (i, (key, v)) in look_numbers(crt).into_iter().enumerate() {
+        put_if(t, key, v, then.map(|n| n[i].1), num(v));
     }
 
     // Saved looks: rewritten wholesale, since they're only edited here.
-    if p.looks.is_empty() {
+    if base.is_some_and(|b| b.looks == p.looks) {
+        // Unchanged here: keep whatever the file has.
+    } else if p.looks.is_empty() {
         doc.remove("look");
     } else {
         let mut arr = ArrayOfTables::new();
@@ -812,14 +977,15 @@ pub fn update_config_text(existing: &str, p: &Persisted) -> Result<String> {
     Ok(doc.to_string())
 }
 
-/// Save `p` to `path`, creating it if needed.
-pub fn save(path: &Path, p: &Persisted) -> Result<()> {
+/// Save `p` to `path`, creating it if needed. See `update_config_text` for
+/// `base`.
+pub fn save(path: &Path, p: &Persisted, base: Option<&Persisted>) -> Result<()> {
     let existing = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let text = update_config_text(&existing, p)?;
+    let text = update_config_text(&existing, p, base)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -943,7 +1109,7 @@ mod tests {
             font_size: 24.0,
             window: Some((120, 40)),
         };
-        let after = update_config_text(before, &saved).unwrap();
+        let after = update_config_text(before, &saved, None).unwrap();
         assert!(after.contains("# my config"));
         assert!(after.contains("# I like lines"));
         assert!(after.contains("program = \"/bin/zsh\""));
@@ -962,11 +1128,54 @@ mod tests {
             window: None,
             ..saved.clone()
         };
-        let kept = update_config_text("[font]\nsize = 22 # keep me\n", &small).unwrap();
+        let kept = update_config_text("[font]\nsize = 22 # keep me\n", &small, None).unwrap();
         assert!(kept.contains("size = 22 # keep me"), "{kept}");
         // Saving into an empty file works too.
-        let fresh = Config::parse(&update_config_text("", &saved).unwrap()).unwrap();
+        let fresh = Config::parse(&update_config_text("", &saved, None).unwrap()).unwrap();
         assert_eq!(fresh.crt.bloom, crt.bloom);
+    }
+
+    #[test]
+    fn tube_settings_parse_and_round_trip() {
+        let c = Config::parse(
+            "[crt]\nmask_type = \"shadow\"\ntube_shape = \"cylindrical\"\nbeam_sim = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.crt.mask_type, MaskType::Shadow);
+        assert_eq!(c.crt.tube_shape, TubeShape::Cylindrical);
+        assert!(c.crt.beam_sim);
+        let defaults = Config::parse("").unwrap();
+        assert_eq!(defaults.crt.mask_type, MaskType::Grille);
+        assert_eq!(defaults.crt.tube_shape, TubeShape::Spherical);
+        assert!(!defaults.crt.beam_sim);
+        let text = update_config_text("", &Persisted::from_config(&c), None).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().crt, c.crt);
+        // Presets and looks keep the tube hardware.
+        let after = Preset::HeavyRetro.apply(&c.crt);
+        assert_eq!(
+            (after.mask_type, after.tube_shape, after.beam_sim),
+            (MaskType::Shadow, TubeShape::Cylindrical, true)
+        );
+    }
+
+    #[test]
+    fn save_with_base_writes_only_changes() {
+        // Another window set scanlines to 0.9 after this one started; this
+        // window only changed burn-in, so scanlines must survive.
+        let base = Persisted::from_config(&Config::default());
+        let mine = Persisted {
+            crt: CrtConfig {
+                burn_in: 0.7,
+                ..base.crt.clone()
+            },
+            ..base.clone()
+        };
+        let file = "[crt]\nscanlines = 0.9\n";
+        let out = update_config_text(file, &mine, Some(&base)).unwrap();
+        let parsed = Config::parse(&out).unwrap();
+        assert_eq!(parsed.crt.scanlines, 0.9);
+        assert_eq!(parsed.crt.burn_in, 0.7);
+        assert!(!out.contains("[sound]\nenabled"), "{out}");
     }
 
     #[test]
@@ -986,7 +1195,7 @@ mod tests {
             looks: looks.clone(),
             ..Persisted::from_config(&Config::default())
         };
-        let text = update_config_text("", &saved).unwrap();
+        let text = update_config_text("", &saved, None).unwrap();
         let parsed = Config::parse(&text).unwrap();
         assert_eq!(parsed.looks.len(), 1);
         assert_eq!(parsed.looks[0].name, "My look 1");
@@ -1007,7 +1216,7 @@ mod tests {
             ..saved
         };
         assert!(
-            !update_config_text(&text, &cleared)
+            !update_config_text(&text, &cleared, None)
                 .unwrap()
                 .contains("look")
         );

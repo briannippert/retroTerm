@@ -7,7 +7,8 @@
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    CrtConfig, Look, Param, Phosphor, Preset, SaverKind, ScreensaverConfig, SoundConfig,
+    CrtConfig, Look, MaskType, Param, Phosphor, Preset, SaverKind, ScreensaverConfig, SoundConfig,
+    TubeShape,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +21,9 @@ pub enum Action {
     ToggleEffects,
     ToggleAnimate,
     TogglePowerOn,
+    MaskType(MaskType),
+    TubeShape(TubeShape),
+    ToggleBeamSim,
     ResetEffects,
     SetParam(Param, f32),
     Preset(Preset),
@@ -68,6 +72,7 @@ pub enum PanelId {
     Root,
     Phosphor,
     Effects,
+    Tube,
     Presets,
     View,
     Sound,
@@ -142,6 +147,8 @@ pub struct MenuContext {
     pub sound: SoundConfig,
     pub screensaver: ScreensaverConfig,
     pub looks: Vec<Look>,
+    /// The display refreshes fast enough (100 Hz+) for beam simulation.
+    pub fast_display: bool,
 }
 
 fn action(label: &str, hint: &'static str, action: Action) -> Item {
@@ -316,6 +323,10 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 })
                 .collect();
             items.push(Item::Separator);
+            items.push(Item::Submenu {
+                label: "Tube",
+                id: PanelId::Tube,
+            });
             items.push(action("Degauss", "Ctrl+Shift+D", Action::Degauss));
             items.push(marked(
                 "Animate flicker & noise",
@@ -331,6 +342,44 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
             ));
             items.push(action("Reset to defaults", "", Action::ResetEffects));
             ("Effects".into(), items)
+        }
+        PanelId::Tube => {
+            // The mask only exists on color tubes.
+            let color = !crt.phosphor.is_mono();
+            let mut items: Vec<Item> = MaskType::ALL
+                .iter()
+                .map(|&m| {
+                    with_enabled(
+                        marked(
+                            m.label(),
+                            "",
+                            Action::MaskType(m),
+                            Mark::Radio(crt.mask_type == m),
+                        ),
+                        color,
+                    )
+                })
+                .collect();
+            items.push(Item::Separator);
+            items.extend(TubeShape::ALL.iter().map(|&t| {
+                marked(
+                    t.label(),
+                    "",
+                    Action::TubeShape(t),
+                    Mark::Radio(crt.tube_shape == t),
+                )
+            }));
+            items.push(Item::Separator);
+            items.push(with_enabled(
+                marked(
+                    "Beam simulation (120 Hz+)",
+                    "",
+                    Action::ToggleBeamSim,
+                    Mark::Check(crt.beam_sim),
+                ),
+                ctx.fast_display,
+            ));
+            ("Tube".into(), items)
         }
         PanelId::Presets => {
             let mut items: Vec<Item> = Preset::ALL
@@ -1201,6 +1250,7 @@ mod tests {
             has_selection: false,
             can_paste: true,
             fullscreen: false,
+            fast_display: true,
             link: None,
             sound: SoundConfig::default(),
             screensaver: ScreensaverConfig::default(),
@@ -1242,7 +1292,7 @@ mod tests {
         line.into_iter().collect()
     }
 
-    const PANELS: [PanelId; 8] = [
+    const PANELS: [PanelId; 9] = [
         PanelId::Root,
         PanelId::Phosphor,
         PanelId::Effects,
@@ -1250,8 +1300,46 @@ mod tests {
         PanelId::View,
         PanelId::Sound,
         PanelId::Saver,
+        PanelId::Tube,
         PanelId::About,
     ];
+
+    #[test]
+    fn tube_menu_masks_only_for_color_and_beam_sim_needs_fast_display() {
+        let enabled = |items: &[Item], want: Action| {
+            items.iter().find_map(|i| match i {
+                Item::Action {
+                    action, enabled, ..
+                } if *action == want => Some(*enabled),
+                _ => None,
+            })
+        };
+        let mono = ctx(); // amber
+        let (_, items) = build(PanelId::Tube, &mono);
+        assert_eq!(
+            enabled(&items, Action::MaskType(MaskType::Slot)),
+            Some(false)
+        );
+        assert_eq!(
+            enabled(&items, Action::TubeShape(TubeShape::Cylindrical)),
+            Some(true)
+        );
+        assert_eq!(enabled(&items, Action::ToggleBeamSim), Some(true));
+        let color = MenuContext {
+            crt: CrtConfig {
+                phosphor: Phosphor::Color,
+                ..CrtConfig::default()
+            },
+            fast_display: false,
+            ..ctx()
+        };
+        let (_, items) = build(PanelId::Tube, &color);
+        assert_eq!(
+            enabled(&items, Action::MaskType(MaskType::Slot)),
+            Some(true)
+        );
+        assert_eq!(enabled(&items, Action::ToggleBeamSim), Some(false));
+    }
 
     #[test]
     fn every_panel_draws_within_its_width() {
