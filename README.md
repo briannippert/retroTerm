@@ -4,13 +4,17 @@ A GPU-accelerated terminal emulator that looks like an old CRT. It's written in 
 
 * **Terminal core:** [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal) handles VT parsing, scrollback and the PTY.
 * **Rendering:** `wgpu` + `winit`, with glyphs rasterized by `ab_glyph` into an atlas.
-* **CRT pipeline:** each frame goes cell grid → phosphor persistence → bloom blur → CRT composite. The composite pass adds:
-  * barrel curvature, rounded tube corners and a bezel
-  * scanlines and an aperture-grille mask
-  * chromatic aberration
-  * vignette, flicker, a rolling hum bar and static
-  * a glass reflection
+* **CRT pipeline:** each frame goes cell grid → phosphor persistence → bloom and halation → CRT composite, all in linear light, with sRGB applied at the end. The composite pass adds:
+  * barrel curvature (spherical, or cylindrical like a Trinitron), rounded tube corners and a bezel
+  * scanlines drawn as beam profiles: dim lines are thin, bright lines swell and fill the gaps
+  * a phosphor mask on color tubes only (aperture grille, slot mask or shadow mask); monochrome tubes had a continuous phosphor
+  * convergence error on color tubes (red and blue land slightly off, more toward the corners) and edge defocus on mono tubes
+  * phosphor afterglow that fades along each phosphor's own curve (amber has a long tail; on a color tube blue fades first and red lingers)
+  * a tight glow plus wide halation from light scattering in the glass
+  * vignette, flicker, horizontal sync jitter, a hum bar that rolls at the mains beat (about one pass every 16 s) and a glass reflection
+  * high-voltage sag: a bright picture grows and dims slightly
   * power-on/off beam animations
+  * optional beam simulation on 120 Hz+ displays (see [CRT extras](#crt-extras))
 
 ![green phosphor](docs/green.png)
 ![amber phosphor running htop](docs/amber-htop.png)
@@ -95,6 +99,8 @@ When more than one tab is open, the top row becomes a tab bar. Click a tab to sw
 * **Degauss** (Ctrl+Shift+D, or Effects → Degauss): the picture shakes and rainbow blotches swirl and fade over about two seconds, the way a monitor's degaussing coil did, with the matching "bwong".
 * **Custom phosphor:** pick any hue and saturation from the Phosphor menu. It works like the other mono phosphors.
 * **Saved looks:** save your tuned settings as named looks in the Presets menu. They're stored as `[[look]]` tables in the config; you can rename them there.
+* **Tube** (Effects → Tube): choose the color mask (aperture grille, slot mask or shadow mask) and the glass shape (spherical, or flat-vertical like a Trinitron).
+* **Beam simulation** (Effects → Tube, 120 Hz+ displays only): each 60 Hz frame is split across your display's refreshes, and only the band the electron beam just swept lights up. A bright pixel spills into the following refreshes, so each frame still averages to the right brightness. This brings back a real CRT's motion clarity and 60 Hz flicker. It needs a steady frame rate, and it's off for screenshots.
 * **Burn-in** (Effects slider, off by default): text that stays in one place for minutes slowly burns into the phosphor. It shows as a faint ghost after the screen changes, and heals over about half an hour. It builds while the window is idle, too. Turning the slider up makes ghosts more visible. Saved looks and presets don't change it.
 
 ## Screen saver
@@ -126,9 +132,11 @@ Press **Ctrl+Shift+F**, or choose **Find...** in the menu, to search the scrollb
 
 Hold **Ctrl** over a URL to underline it, then **Ctrl+click** to open it in your default browser. In mouse-aware apps, use **Ctrl+Shift+click**. retroTerm recognizes `http(s)://`, `ftp://`, `file://` and `mailto:` links, including links that wrap onto the next line, and leaves trailing punctuation out of the link. It also recognizes links that programs mark with OSC 8 (`ls --hyperlink`, `gcc` diagnostics and similar), even when the visible text isn't a URL. Right-click a link to get **Open link** and **Copy link address** in the menu.
 
-## Screenshots for debugging
+## Screenshots and benchmarks for debugging
 
 `RETROTERM_SCREENSHOT=out.png` writes one rendered frame to `out.png` and then exits. The capture happens after `RETROTERM_SCREENSHOT_DELAY` seconds (default 2.5). This is how the images above were made.
+
+`RETROTERM_BENCH=8` turns vsync off, times every frame for 8 seconds (after a 2-second warm-up), prints the mean, p50, p95 and p99 frame times to stderr, and exits. Compare runs on the same machine, and let it cool between them: laptops throttle.
 
 ## Mouse
 
@@ -136,7 +144,7 @@ Hold **Ctrl** over a URL to underline it, then **Ctrl+click** to open it in your
 * **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
 * **Menu:** right-click (Shift+right-click in mouse-aware apps), or press Ctrl+Shift+M or the Menu key to open it at the text cursor. It has cascading submenus:
   * **Phosphor:** green, amber, white, custom or color, with color swatches, and CRT effects on/off. Hue and saturation sliders set the custom phosphor; moving either one switches to it.
-  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, color fringe, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus **Degauss**, animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
+  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, convergence, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus the **Tube** submenu, **Degauss**, animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
   * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, followed by your own saved looks. A dot marks the one your settings match. **Save current look** adds your current settings as "My look 1", "My look 2" and so on (up to 9). **Delete this look** removes the selected one.
   * **View:** text size, fullscreen and the screen saver. In fullscreen there's no bezel and the picture fills the whole screen.
   * **Sound:** sound effects, key clicks, volume and a test sound.

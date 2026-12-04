@@ -8,19 +8,24 @@ use anyhow::{Context, Result};
 use winit::window::Window;
 
 use atlas::FontRaster;
-use crt::{CrtUniforms, PostChain};
+use crt::{CrtUniforms, PersistUniforms, PostChain};
 use grid::{FrameCells, GridPipeline};
 
 pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// How much of the window the bezel takes: >1 shrinks the tube face.
 pub const OVERSCAN: f32 = 1.045;
 
-/// Barrel mapping from window uv to screen-texture uv. Mirrors `crt_map`
-/// in crt.wgsl so mouse picking lands on the glyph the user sees.
-pub fn crt_map(uv: [f32; 2], k: f32, overscan: f32) -> [f32; 2] {
+/// Barrel mapping from window uv to screen-texture uv. Mirrors `barrel`
+/// in crt.wgsl so mouse picking lands on the glyph the user sees. A
+/// cylindrical (flat-vertical) tube only bows the horizontal lines.
+pub fn crt_map(uv: [f32; 2], k: f32, overscan: f32, cylindrical: bool) -> [f32; 2] {
     let dx = uv[0] * 2.0 - 1.0;
     let dy = uv[1] * 2.0 - 1.0;
-    let wx = dx * (1.0 + k * dy * dy);
+    let wx = if cylindrical {
+        dx
+    } else {
+        dx * (1.0 + k * dy * dy)
+    };
     let wy = dy * (1.0 + k * dx * dx);
     [wx * 0.5 * overscan + 0.5, wy * 0.5 * overscan + 0.5]
 }
@@ -156,6 +161,8 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("retroterm"),
+                // Packed-float render targets save bandwidth in the CRT chain.
+                required_features: adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE,
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 ..Default::default()
@@ -167,10 +174,13 @@ impl Renderer {
         let mut surface_config = surface
             .get_default_config(&adapter, w, h)
             .context("surface unsupported by adapter")?;
-        // Do the CRT math in gamma space: prefer a non-sRGB swapchain.
+        // The CRT pass works in linear light: an sRGB swapchain encodes the
+        // output for free. (Without one, the shader encodes it.)
         let caps = surface.get_capabilities(&adapter);
         log::debug!("surface formats: {:?}", caps.formats);
         let preferred = [
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ];
@@ -178,7 +188,12 @@ impl Renderer {
             surface_config.format = *f;
         }
         log::info!("surface format: {:?}", surface_config.format);
-        surface_config.present_mode = wgpu::PresentMode::Fifo;
+        // RETROTERM_BENCH: draw as fast as possible to measure frame time.
+        surface_config.present_mode = if std::env::var_os("RETROTERM_BENCH").is_some() {
+            wgpu::PresentMode::AutoNoVsync
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
@@ -197,6 +212,11 @@ impl Renderer {
             raster,
             capture: None,
         })
+    }
+
+    /// Whether the swapchain encodes sRGB itself.
+    pub fn srgb_output(&self) -> bool {
+        self.surface_config.format.is_srgb()
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -218,8 +238,9 @@ impl Renderer {
     pub fn render(
         &mut self,
         cells: &FrameCells,
-        decay: f32,
+        persist: &PersistUniforms,
         bloom_spread: f32,
+        glow: bool,
         uniforms: &CrtUniforms,
     ) -> bool {
         let frame = match self.surface.get_current_texture() {
@@ -250,8 +271,9 @@ impl Renderer {
             &self.queue,
             &mut encoder,
             &view,
-            decay,
+            persist,
             bloom_spread,
+            glow,
             uniforms,
         );
         let readback = self.capture.take().and_then(|path| {
@@ -366,18 +388,21 @@ mod tests {
 
     #[test]
     fn crt_map_fixed_points() {
-        let c = crt_map([0.5, 0.5], 0.1, 1.0);
+        let c = crt_map([0.5, 0.5], 0.1, 1.0, false);
         assert!((c[0] - 0.5).abs() < 1e-6 && (c[1] - 0.5).abs() < 1e-6);
         // Edge midpoints are not bent without overscan.
-        let e = crt_map([1.0, 0.5], 0.1, 1.0);
+        let e = crt_map([1.0, 0.5], 0.1, 1.0, false);
         assert!((e[0] - 1.0).abs() < 1e-6 && (e[1] - 0.5).abs() < 1e-6);
         // Corners bulge outward.
-        let k = crt_map([1.0, 1.0], 0.1, 1.0);
+        let k = crt_map([1.0, 1.0], 0.1, 1.0, false);
         assert!(k[0] > 1.0 && k[1] > 1.0);
         // Symmetric.
-        let a = crt_map([0.2, 0.3], 0.1, OVERSCAN);
-        let b = crt_map([0.8, 0.7], 0.1, OVERSCAN);
+        let a = crt_map([0.2, 0.3], 0.1, OVERSCAN, false);
+        let b = crt_map([0.8, 0.7], 0.1, OVERSCAN, false);
         assert!((a[0] + b[0] - 1.0).abs() < 1e-5 && (a[1] + b[1] - 1.0).abs() < 1e-5);
+        // A cylindrical tube keeps vertical lines straight.
+        let cyl = crt_map([1.0, 1.0], 0.1, 1.0, true);
+        assert!((cyl[0] - 1.0).abs() < 1e-6 && cyl[1] > 1.0);
     }
 
     #[test]

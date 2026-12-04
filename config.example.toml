@@ -32,13 +32,15 @@ animate = true       # flicker/noise/hum need continuous redraw; false saves bat
 power_on = true      # power-on / power-off tube animation
 curvature = 0.035    # barrel distortion of the text (higher = more lean near corners)
 tube_curvature = 0.12  # bulge of the glass outline/bezel
-scanlines = 0.45     # 0..1 darkness of scanline gaps
-scanline_period = 0  # px; 0 = cell height / 8 (one per font pixel row at 2x)
-mask = 0.20          # aperture-grille RGB stripes
+tube_shape = "spherical"  # spherical | cylindrical (flat top to bottom, like a Trinitron)
+scanlines = 0.45     # 0..1 strength of the beam-shaped scanlines
+scanline_period = 0  # px; 0 = one per font pixel row (or per 2, 4 rows), at least 3 px
+mask = 0.20          # phosphor mask strength; color phosphor only (mono tubes had none)
+mask_type = "grille" # grille (Trinitron stripes) | slot (TV) | shadow (dot triads)
 bloom = 0.55         # glow strength
 bloom_spread = 1.6   # glow radius
 persistence = 0.07   # phosphor afterglow time constant, seconds (0 = off)
-chromatic = 1.2      # RGB convergence error at the edges, px
+chromatic = 1.2      # convergence error, px: color fringes on color tubes, soft focus at the edges on mono
 vignette = 0.35
 flicker = 0.025
 noise = 0.035
@@ -48,6 +50,7 @@ brightness = 1.2
 custom_hue = 190     # degrees, for phosphor = "custom"
 custom_saturation = 0.75
 burn_in = 0          # 0..1; how visibly long-static text burns in (0 = off)
+beam_sim = false     # 120 Hz+ displays: draw the picture as a rolling 60 Hz beam scan
 
 # Saved looks (Presets → Save current look) appear as:
 # [[look]]

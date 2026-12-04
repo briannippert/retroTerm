@@ -1,4 +1,5 @@
-//! Post-processing: phosphor persistence → bloom blur → CRT composite.
+//! Post-processing, all in linear light:
+//! phosphor persistence → bloom (narrow glow + wide halation) → CRT composite.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -14,19 +15,51 @@ pub struct CrtUniforms {
     pub e: [f32; 4],
     pub f: [f32; 4],
     pub g: [f32; 4],
+    pub h: [f32; 4],
+    pub i: [f32; 4],
     /// Up to four rects (texture uv x0,y0,x1,y1) shown without mono tint.
     pub swatch: [[f32; 4]; 4],
 }
 
+/// Phosphor decay for the persistence pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct PersistUniforms {
+    /// Seconds since the last frame, decay time constant (s), weight of the
+    /// slow tail, persistence on (0/1).
+    pub a: [f32; 4],
+    /// Per-channel time-constant multipliers (rgb).
+    pub b: [f32; 4],
+}
+
 struct Targets {
     scene: wgpu::TextureView,
-    history: [wgpu::TextureView; 2],
+    /// Phosphor state ping-pong: rgb = brightness at last excitation, a = age.
+    state: [wgpu::TextureView; 2],
+    /// What the phosphor emits this frame (linear).
+    display: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
-    persist_bg: [wgpu::BindGroup; 2],
-    blur_h_bg: [wgpu::BindGroup; 2],
-    blur_v_bg: wgpu::BindGroup,
-    crt_bg: [wgpu::BindGroup; 2],
     bloom_b: wgpu::TextureView,
+    wide_a: wgpu::TextureView,
+    wide_b: wgpu::TextureView,
+    persist_bg: [wgpu::BindGroup; 2],
+    blur_h_bg: wgpu::BindGroup,
+    blur_v_bg: wgpu::BindGroup,
+    /// Halation blur, run twice: h from the glow, v, then h and v again.
+    wide_h1_bg: wgpu::BindGroup,
+    wide_h2_bg: wgpu::BindGroup,
+    wide_v_bg: wgpu::BindGroup,
+    crt_bg: wgpu::BindGroup,
+}
+
+struct Buffers {
+    persist: wgpu::Buffer,
+    blur_h: wgpu::Buffer,
+    blur_v: wgpu::Buffer,
+    wide_h1: wgpu::Buffer,
+    wide_h2: wgpu::Buffer,
+    wide_v: wgpu::Buffer,
+    crt: wgpu::Buffer,
 }
 
 pub struct PostChain {
@@ -37,13 +70,15 @@ pub struct PostChain {
     blur_bgl: wgpu::BindGroupLayout,
     crt_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    persist_ub: wgpu::Buffer,
-    blur_h_ub: wgpu::Buffer,
-    blur_v_ub: wgpu::Buffer,
-    crt_ub: wgpu::Buffer,
+    ub: Buffers,
     targets: Targets,
     size: (u32, u32),
+    /// Format of the emitted-light buffers (display, glow): packed floats
+    /// where the GPU can render to them, to save memory bandwidth.
+    light: wgpu::TextureFormat,
     frame: usize,
+    /// The glow buffers were cleared and glow is still off.
+    glow_cleared: bool,
 }
 
 fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -60,9 +95,14 @@ fn pipeline(
     label: &str,
     src: &str,
     bgl: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    formats: &[wgpu::TextureFormat],
 ) -> wgpu::RenderPipeline {
-    let source = format!("{}\n{}", include_str!("../shaders/fullscreen.wgsl"), src);
+    let source = format!(
+        "{}\n{}\n{}",
+        include_str!("../shaders/fullscreen.wgsl"),
+        include_str!("../shaders/color.wgsl"),
+        src
+    );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -72,6 +112,16 @@ fn pipeline(
         bind_group_layouts: &[Some(bgl)],
         immediate_size: 0,
     });
+    let targets: Vec<Option<wgpu::ColorTargetState>> = formats
+        .iter()
+        .map(|&format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .collect();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
@@ -88,18 +138,19 @@ fn pipeline(
             module: &module,
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &targets,
         }),
         multiview_mask: None,
         cache: None,
     })
 }
 
-fn target(device: &wgpu::Device, label: &str, w: u32, h: u32) -> wgpu::TextureView {
+fn target(
+    device: &wgpu::Device,
+    label: &str,
+    (w, h): (u32, u32),
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -111,7 +162,7 @@ fn target(device: &wgpu::Device, label: &str, w: u32, h: u32) -> wgpu::TextureVi
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SCENE_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
@@ -125,12 +176,28 @@ fn tex(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
+fn buf(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: b.as_entire_binding(),
+    }
+}
+
 impl PostChain {
     pub fn new(
         device: &wgpu::Device,
         surface_format: wgpu::TextureFormat,
         size: (u32, u32),
     ) -> Self {
+        let light = if device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            SCENE_FORMAT
+        };
+        log::info!("light buffers: {light:?}");
         use wgpu::ShaderStages as S;
         let persist_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("persist bgl"),
@@ -155,6 +222,7 @@ impl PostChain {
                 texture_entry(1, true),
                 sampler_entry(2),
                 uniform_entry(3, S::FRAGMENT),
+                texture_entry(4, true),
             ],
         });
         let persist = pipeline(
@@ -162,21 +230,21 @@ impl PostChain {
             "persist",
             include_str!("../shaders/persist.wgsl"),
             &persist_bgl,
-            SCENE_FORMAT,
+            &[SCENE_FORMAT, light],
         );
         let blur = pipeline(
             device,
             "blur",
             include_str!("../shaders/blur.wgsl"),
             &blur_bgl,
-            SCENE_FORMAT,
+            &[light],
         );
         let crt = pipeline(
             device,
             "crt",
             include_str!("../shaders/crt.wgsl"),
             &crt_bgl,
-            surface_format,
+            &[surface_format],
         );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -187,22 +255,28 @@ impl PostChain {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let persist_ub = uniform_buffer(device, "persist ub", 16);
-        let blur_h_ub = uniform_buffer(device, "blur h ub", 16);
-        let blur_v_ub = uniform_buffer(device, "blur v ub", 16);
-        let crt_ub = uniform_buffer(device, "crt ub", std::mem::size_of::<CrtUniforms>() as u64);
-
+        let ub = Buffers {
+            persist: uniform_buffer(
+                device,
+                "persist ub",
+                std::mem::size_of::<PersistUniforms>() as u64,
+            ),
+            blur_h: uniform_buffer(device, "blur h ub", 16),
+            blur_v: uniform_buffer(device, "blur v ub", 16),
+            wide_h1: uniform_buffer(device, "wide h1 ub", 16),
+            wide_h2: uniform_buffer(device, "wide h2 ub", 16),
+            wide_v: uniform_buffer(device, "wide v ub", 16),
+            crt: uniform_buffer(device, "crt ub", std::mem::size_of::<CrtUniforms>() as u64),
+        };
         let targets = Self::make_targets(
             device,
             size,
+            light,
             &persist_bgl,
             &blur_bgl,
             &crt_bgl,
             &sampler,
-            &persist_ub,
-            &blur_h_ub,
-            &blur_v_ub,
-            &crt_ub,
+            &ub,
         );
         PostChain {
             persist,
@@ -212,13 +286,12 @@ impl PostChain {
             blur_bgl,
             crt_bgl,
             sampler,
-            persist_ub,
-            blur_h_ub,
-            blur_v_ub,
-            crt_ub,
+            ub,
             targets,
             size,
+            light,
             frame: 0,
+            glow_cleared: false,
         }
     }
 
@@ -226,23 +299,26 @@ impl PostChain {
     fn make_targets(
         device: &wgpu::Device,
         (w, h): (u32, u32),
+        light: wgpu::TextureFormat,
         persist_bgl: &wgpu::BindGroupLayout,
         blur_bgl: &wgpu::BindGroupLayout,
         crt_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-        persist_ub: &wgpu::Buffer,
-        blur_h_ub: &wgpu::Buffer,
-        blur_v_ub: &wgpu::Buffer,
-        crt_ub: &wgpu::Buffer,
+        ub: &Buffers,
     ) -> Targets {
-        let scene = target(device, "scene", w, h);
-        let history = [
-            target(device, "history 0", w, h),
-            target(device, "history 1", w, h),
+        let full = (w, h);
+        let scene = target(device, "scene", full, SCENE_FORMAT);
+        let state = [
+            target(device, "phosphor state 0", full, SCENE_FORMAT),
+            target(device, "phosphor state 1", full, SCENE_FORMAT),
         ];
-        let (bw, bh) = ((w / 2).max(1), (h / 2).max(1));
-        let bloom_a = target(device, "bloom a", bw, bh);
-        let bloom_b = target(device, "bloom b", bw, bh);
+        let display = target(device, "display", full, light);
+        let half = ((w / 2).max(1), (h / 2).max(1));
+        let bloom_a = target(device, "bloom a", half, light);
+        let bloom_b = target(device, "bloom b", half, light);
+        let quarter = ((w / 4).max(1), (h / 4).max(1));
+        let wide_a = target(device, "wide a", quarter, light);
+        let wide_b = target(device, "wide b", quarter, light);
         let samp = |b| wgpu::BindGroupEntry {
             binding: b,
             resource: wgpu::BindingResource::Sampler(sampler),
@@ -251,65 +327,46 @@ impl PostChain {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("persist bg"),
                 layout: persist_bgl,
-                entries: &[
-                    tex(0, &scene),
-                    tex(1, &history[1 - i]),
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: persist_ub.as_entire_binding(),
-                    },
-                ],
+                entries: &[tex(0, &scene), tex(1, &state[1 - i]), buf(2, &ub.persist)],
             })
         });
-        let blur_h_bg = [0, 1].map(|i| {
+        let blur_bg = |label, src: &wgpu::TextureView, b: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("blur h bg"),
+                label: Some(label),
                 layout: blur_bgl,
-                entries: &[
-                    tex(0, &history[i]),
-                    samp(1),
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: blur_h_ub.as_entire_binding(),
-                    },
-                ],
+                entries: &[tex(0, src), samp(1), buf(2, b)],
             })
-        });
-        let blur_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blur v bg"),
-            layout: blur_bgl,
+        };
+        let blur_h_bg = blur_bg("blur h bg", &display, &ub.blur_h);
+        let blur_v_bg = blur_bg("blur v bg", &bloom_a, &ub.blur_v);
+        let wide_h1_bg = blur_bg("wide h1 bg", &bloom_b, &ub.wide_h1);
+        let wide_h2_bg = blur_bg("wide h2 bg", &wide_b, &ub.wide_h2);
+        let wide_v_bg = blur_bg("wide v bg", &wide_a, &ub.wide_v);
+        let crt_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("crt bg"),
+            layout: crt_bgl,
             entries: &[
-                tex(0, &bloom_a),
-                samp(1),
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: blur_v_ub.as_entire_binding(),
-                },
+                tex(0, &display),
+                tex(1, &bloom_b),
+                samp(2),
+                buf(3, &ub.crt),
+                tex(4, &wide_b),
             ],
-        });
-        let crt_bg = [0, 1].map(|i| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("crt bg"),
-                layout: crt_bgl,
-                entries: &[
-                    tex(0, &history[i]),
-                    tex(1, &bloom_b),
-                    samp(2),
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: crt_ub.as_entire_binding(),
-                    },
-                ],
-            })
         });
         Targets {
             scene,
-            history,
+            state,
+            display,
             bloom_a,
             bloom_b,
+            wide_a,
+            wide_b,
             persist_bg,
             blur_h_bg,
             blur_v_bg,
+            wide_h1_bg,
+            wide_h2_bg,
+            wide_v_bg,
             crt_bg,
         }
     }
@@ -319,17 +376,16 @@ impl PostChain {
             return;
         }
         self.size = size;
+        self.glow_cleared = false;
         self.targets = Self::make_targets(
             device,
             size,
+            self.light,
             &self.persist_bgl,
             &self.blur_bgl,
             &self.crt_bgl,
             &self.sampler,
-            &self.persist_ub,
-            &self.blur_h_ub,
-            &self.blur_v_ub,
-            &self.crt_ub,
+            &self.ub,
         );
     }
 
@@ -338,47 +394,91 @@ impl PostChain {
         &self.targets.scene
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
-        decay: f32,
+        persist: &PersistUniforms,
         bloom_spread: f32,
+        glow: bool,
         uniforms: &CrtUniforms,
     ) {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        queue.write_buffer(
-            &self.persist_ub,
-            0,
-            bytemuck::cast_slice(&[decay, 0.0, 0.0, 0.0]),
-        );
-        queue.write_buffer(
-            &self.blur_h_ub,
-            0,
-            bytemuck::cast_slice(&[bloom_spread / w, 0.0, 0.0, 0.0]),
-        );
-        queue.write_buffer(
-            &self.blur_v_ub,
-            0,
-            bytemuck::cast_slice(&[0.0, 2.0 * bloom_spread / h, 0.0, 0.0]),
-        );
-        queue.write_buffer(&self.crt_ub, 0, bytemuck::bytes_of(uniforms));
+        let step = |x: f32, y: f32| bytemuck::cast_slice::<f32, u8>(&[x, y, 0.0, 0.0]).to_vec();
+        queue.write_buffer(&self.ub.persist, 0, bytemuck::bytes_of(persist));
+        queue.write_buffer(&self.ub.blur_h, 0, &step(bloom_spread / w, 0.0));
+        queue.write_buffer(&self.ub.blur_v, 0, &step(0.0, bloom_spread / h));
+        // Halation: light scattered inside the faceplate, much wider. Steps
+        // stay under ~2 source texels so the taps don't leave gaps (streaks).
+        let k = (bloom_spread / 1.6).clamp(0.5, 1.5);
+        queue.write_buffer(&self.ub.wide_h1, 0, &step(4.0 * k / w, 0.0));
+        queue.write_buffer(&self.ub.wide_h2, 0, &step(6.0 * k / w, 0.0));
+        queue.write_buffer(&self.ub.wide_v, 0, &step(0.0, 6.0 * k / h));
+        queue.write_buffer(&self.ub.crt, 0, bytemuck::bytes_of(uniforms));
 
         self.frame ^= 1;
         let i = self.frame;
         let t = &self.targets;
-        fullscreen_pass(
-            encoder,
-            "persist",
-            &t.history[i],
-            &self.persist,
-            &t.persist_bg[i],
-        );
-        fullscreen_pass(encoder, "blur h", &t.bloom_a, &self.blur, &t.blur_h_bg[i]);
-        fullscreen_pass(encoder, "blur v", &t.bloom_b, &self.blur, &t.blur_v_bg);
-        fullscreen_pass(encoder, "crt", output, &self.crt, &t.crt_bg[i]);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("persist"),
+                color_attachments: &[Some(attachment(&t.state[i])), Some(attachment(&t.display))],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.persist);
+            pass.set_bind_group(0, &t.persist_bg[i], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // The glow buffers also feed the bezel reflection and the picture
+        // level; without glow (or effects) they're cleared once and skipped.
+        if glow || !self.glow_cleared {
+            self.glow_cleared = !glow;
+            let passes = [
+                ("blur h", &t.bloom_a, &t.blur_h_bg),
+                ("blur v", &t.bloom_b, &t.blur_v_bg),
+                ("wide h1", &t.wide_a, &t.wide_h1_bg),
+                ("wide v1", &t.wide_b, &t.wide_v_bg),
+                ("wide h2", &t.wide_a, &t.wide_h2_bg),
+                ("wide v2", &t.wide_b, &t.wide_v_bg),
+            ];
+            for (label, view, bg) in passes {
+                if glow {
+                    fullscreen_pass(encoder, label, view, &self.blur, bg);
+                } else {
+                    clear_pass(encoder, label, view);
+                }
+            }
+        }
+        fullscreen_pass(encoder, "crt", output, &self.crt, &t.crt_bg);
     }
+}
+
+fn attachment(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            store: wgpu::StoreOp::Store,
+        },
+    }
+}
+
+fn clear_pass(encoder: &mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureView) {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(attachment(view))],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 }
 
 fn fullscreen_pass(
@@ -390,15 +490,7 @@ fn fullscreen_pass(
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
+        color_attachments: &[Some(attachment(view))],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
