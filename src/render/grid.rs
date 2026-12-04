@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::atlas::{ATLAS_SIZE, FontRaster, Style};
 use super::{Layout, SCENE_FORMAT};
+use crate::menu::{LineKind, Menu};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -249,6 +250,57 @@ pub fn build<T: EventListener>(
         }
     }
     out
+}
+
+/// Draw the context menu on top of the terminal (Turbo Vision colours).
+pub fn draw_menu(menu: &Menu, raster: &mut FontRaster, layout: &Layout, out: &mut FrameCells) {
+    const BG: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
+    const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    const DISABLED: [f32; 4] = [0.333, 0.333, 0.333, 1.0];
+    const HOVER: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    const HOVER_TEXT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+    const SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
+
+    let (cw, ch) = (layout.cell_w, layout.cell_h);
+    let x0 = layout.origin_x + menu.col as f32 * cw;
+    let y0 = layout.origin_y + menu.row as f32 * ch;
+    let w = menu.width as f32 * cw;
+    let h = menu.height() as f32 * ch;
+
+    // Drop shadow: two cells right, one row down.
+    out.fg.push(quad([x0 + w, y0 + ch, 2.0 * cw, h], SHADOW));
+    out.fg
+        .push(quad([x0 + 2.0 * cw, y0 + h, w - 2.0 * cw, ch], SHADOW));
+    out.fg.push(quad([x0, y0, w, h], BG));
+
+    for (r, line) in menu.lines().iter().enumerate() {
+        let y = y0 + r as f32 * ch;
+        let color = match line.kind {
+            LineKind::Disabled => DISABLED,
+            LineKind::Hover => HOVER_TEXT,
+            _ => TEXT,
+        };
+        if line.kind == LineKind::Hover {
+            out.fg.push(quad([x0 + cw, y, w - 2.0 * cw, ch], HOVER));
+        }
+        for (c, chr) in line.text.chars().enumerate() {
+            if chr == ' ' {
+                continue;
+            }
+            // Borders stay black even on disabled rows.
+            let is_border = c == 0 || c + 1 == menu.width;
+            let fg = if is_border { TEXT } else { color };
+            if let Some(g) = raster.glyph(chr, Style::default()) {
+                let x = x0 + c as f32 * cw;
+                out.fg.push(Instance {
+                    rect: [x + g.offset[0], y + g.offset[1], g.size[0], g.size[1]],
+                    uv: g.uv,
+                    color: fg,
+                    kind: 1.0,
+                });
+            }
+        }
+    }
 }
 
 fn quad(rect: [f32; 4], color: [f32; 4]) -> Instance {

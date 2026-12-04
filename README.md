@@ -45,6 +45,7 @@ The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr
 
 * **Selection:** drag to select. Double-click selects a word and triple-click selects a line. Selection follows the screen curvature, so you select what you see.
 * **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
+* **Right-click menu:** copy, paste, select all, clear scrollback, phosphor choice, effects toggle, text size, fullscreen and quit. Use the mouse or the arrow keys, Enter and Esc. In mouse-aware apps, Shift+right-click opens it.
 * **Focus reporting** (mode 1004) is supported.
 
 ## Limitations

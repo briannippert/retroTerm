@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{TermMode, viewport_to_point};
@@ -20,6 +20,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::config::{Config, CrtConfig};
 use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
+use crate::menu::{self, Action, Menu, MenuContext};
 use crate::render::atlas::FontRaster;
 use crate::render::crt::CrtUniforms;
 use crate::render::grid::{self, CursorStyle, Palette};
@@ -87,6 +88,8 @@ struct State {
     focused: bool,
     mouse: PhysicalPosition<f64>,
     selecting: bool,
+    menu: Option<Menu>,
+    swallow_release: bool,
     click_count: u8,
     last_click: Option<(Instant, (usize, usize))>,
     held_button: Option<u8>,
@@ -178,6 +181,8 @@ impl App {
             focused: true,
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
+            menu: None,
+            swallow_release: false,
             click_count: 0,
             last_click: None,
             held_button: None,
@@ -295,56 +300,46 @@ impl State {
             return;
         }
         let m = self.mods;
+
+        if self.menu.is_some() {
+            match &ev.logical_key {
+                Key::Named(NamedKey::Escape) => self.close_menu(),
+                Key::Named(NamedKey::ArrowUp) => self.menu_hover(-1),
+                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => self.menu_hover(1),
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    if let Some(action) = self.menu.as_ref().and_then(|m| m.hovered_action()) {
+                        self.close_menu();
+                        self.perform(action);
+                    }
+                }
+                _ => self.close_menu(),
+            }
+            return;
+        }
+
         if m.control_key()
             && m.shift_key()
             && let PhysicalKey::Code(code) = ev.physical_key
         {
-            let handled = match code {
-                KeyCode::KeyC => {
-                    self.copy();
-                    true
-                }
-                KeyCode::KeyV => {
-                    self.paste();
-                    true
-                }
-                KeyCode::KeyP => {
-                    self.crt.phosphor = self.crt.phosphor.next();
-                    log::info!("phosphor: {:?}", self.crt.phosphor);
-                    true
-                }
-                KeyCode::KeyE => {
-                    self.crt.enabled = !self.crt.enabled;
-                    true
-                }
-                KeyCode::Equal | KeyCode::NumpadAdd => {
-                    self.set_font_px(self.font_px + 2.0);
-                    true
-                }
-                KeyCode::Minus | KeyCode::NumpadSubtract => {
-                    self.set_font_px(self.font_px - 2.0);
-                    true
-                }
-                KeyCode::Digit0 => {
-                    self.set_font_px(self.font_size_default());
-                    true
-                }
-                _ => false,
+            let action = match code {
+                KeyCode::KeyC => Some(Action::Copy),
+                KeyCode::KeyV => Some(Action::Paste),
+                KeyCode::KeyP => Some(Action::Phosphor(self.crt.phosphor.next())),
+                KeyCode::KeyE => Some(Action::ToggleEffects),
+                KeyCode::Equal | KeyCode::NumpadAdd => Some(Action::FontLarger),
+                KeyCode::Minus | KeyCode::NumpadSubtract => Some(Action::FontSmaller),
+                KeyCode::Digit0 => Some(Action::FontReset),
+                _ => None,
             };
-            if handled {
-                self.damage();
+            if let Some(action) = action {
+                self.perform(action);
                 return;
             }
         }
 
         if let Key::Named(named) = &ev.logical_key {
             if *named == NamedKey::F11 && !m.shift_key() && !m.control_key() {
-                let fs = self
-                    .window
-                    .fullscreen()
-                    .is_none()
-                    .then_some(Fullscreen::Borderless(None));
-                self.window.set_fullscreen(fs);
+                self.perform(Action::ToggleFullscreen);
                 return;
             }
             if m.shift_key() && !m.control_key() && !m.alt_key() {
@@ -387,6 +382,117 @@ impl State {
             }
             self.blink_epoch = Instant::now();
             self.session.write(bytes);
+        }
+    }
+
+    fn perform(&mut self, action: Action) {
+        match action {
+            Action::Copy => self.copy(),
+            Action::Paste => self.paste(),
+            Action::SelectAll => {
+                let mut term = self.session.term.lock();
+                let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+                let last = term.last_column();
+                let mut sel = Selection::new(
+                    SelectionType::Simple,
+                    Point::new(top, Column(0)),
+                    Side::Left,
+                );
+                sel.update(Point::new(bottom, last), Side::Right);
+                term.selection = Some(sel);
+            }
+            Action::ClearScrollback => {
+                let mut term = self.session.term.lock();
+                term.scroll_display(Scroll::Bottom);
+                term.grid_mut().clear_history();
+                term.selection = None;
+            }
+            Action::Phosphor(p) => {
+                self.crt.phosphor = p;
+                log::info!("phosphor: {p:?}");
+            }
+            Action::ToggleEffects => self.crt.enabled = !self.crt.enabled,
+            Action::FontLarger => self.set_font_px(self.font_px + 2.0),
+            Action::FontSmaller => self.set_font_px(self.font_px - 2.0),
+            Action::FontReset => self.set_font_px(self.font_size_default()),
+            Action::ToggleFullscreen => {
+                let fs = self
+                    .window
+                    .fullscreen()
+                    .is_none()
+                    .then_some(Fullscreen::Borderless(None));
+                self.window.set_fullscreen(fs);
+            }
+            Action::Quit => self.begin_power_off(),
+        }
+        self.damage();
+    }
+
+    fn open_menu(&mut self) {
+        let has_selection = self
+            .session
+            .term
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
+        let ctx = MenuContext {
+            has_selection,
+            can_paste: self.clipboard.is_some(),
+            phosphor: self.crt.phosphor,
+            effects: self.crt.enabled,
+            fullscreen: self.window.fullscreen().is_some(),
+        };
+        let (col, row, _) = self.mouse_cell();
+        let mut menu = Menu::open(
+            menu::entries(&ctx),
+            col,
+            row,
+            self.layout.cols,
+            self.layout.rows,
+        );
+        menu.hover_at(col, row);
+        self.menu = Some(menu);
+        self.damage();
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu.take().is_some() {
+            self.damage();
+        }
+    }
+
+    fn menu_hover(&mut self, delta: i32) {
+        if let Some(m) = self.menu.as_mut() {
+            m.move_hover(delta);
+        }
+        self.damage();
+    }
+
+    /// Mouse handling while the menu is open; always consumes the event.
+    fn menu_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        let (col, row, _) = self.mouse_cell();
+        match (button, state) {
+            (MouseButton::Right, ElementState::Pressed) => self.open_menu(),
+            (MouseButton::Left, ElementState::Released) => {
+                let Some(menu) = self.menu.as_ref() else {
+                    return;
+                };
+                if let Some(action) = menu.item_at(col, row).and_then(|i| menu.action(i)) {
+                    self.close_menu();
+                    self.perform(action);
+                } else if !menu.contains(col, row) {
+                    self.close_menu();
+                }
+            }
+            (_, ElementState::Pressed)
+                if self.menu.as_ref().is_some_and(|m| !m.contains(col, row)) =>
+            {
+                self.close_menu();
+                // Swallow the matching release too.
+                self.swallow_release = true;
+            }
+            _ => {}
         }
     }
 
@@ -462,6 +568,15 @@ impl State {
         };
         let pressed = state == ElementState::Pressed;
 
+        if self.menu.is_some() {
+            self.menu_mouse_button(button, state);
+            return;
+        }
+        if self.swallow_release && !pressed {
+            self.swallow_release = false;
+            return;
+        }
+
         if self.reporting_mouse() {
             self.held_button = pressed.then_some(code);
             let (c, r, _) = self.mouse_cell();
@@ -501,12 +616,20 @@ impl State {
                 self.damage();
             }
             (MouseButton::Middle, ElementState::Pressed) => self.paste(),
+            (MouseButton::Right, ElementState::Pressed) => self.open_menu(),
             _ => {}
         }
     }
 
     fn on_mouse_move(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse = pos;
+        if self.menu.is_some() {
+            let (col, row, _) = self.mouse_cell();
+            if self.menu.as_mut().is_some_and(|m| m.hover_at(col, row)) {
+                self.damage();
+            }
+            return;
+        }
         if self.held_button.is_some() || self.reporting_mouse() {
             let mode = *self.session.term.lock().mode();
             let (c, r, _) = self.mouse_cell();
@@ -537,6 +660,10 @@ impl State {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.menu.is_some() {
+            self.close_menu();
+            return;
+        }
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64 * 3.0,
             MouseScrollDelta::PixelDelta(p) => p.y / self.layout.cell_h as f64,
@@ -661,6 +788,10 @@ impl State {
                 },
             )
         };
+        let mut cells = cells;
+        if let Some(menu) = &self.menu {
+            grid::draw_menu(menu, &mut self.renderer.raster, &self.layout, &mut cells);
+        }
 
         let c = &self.crt;
         let decay = if c.enabled && c.persistence > 0.0 {
