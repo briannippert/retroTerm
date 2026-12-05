@@ -6,6 +6,7 @@
 #   windows   cross-compiled with mingw-w64, .zip  docker runner (untagged)
 #   macos     test, universal .app in a .dmg      Mac shell runner (tag: macos)
 #   release   upload packages, create the Release (default branch and tags)
+#   github-release  same Release on the GitHub mirror (after release)
 #   pages     project website from docs/ (default branch only)
 #
 # Versions: packaging/ci-version.sh stamps MAJOR.MINOR.<pipeline number> into
@@ -143,6 +144,7 @@ release:
     - packaging/ci-version.sh
     - version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
     - tag="${CI_COMMIT_TAG:-v$version}"
+    - echo "RELEASE_TAG=$tag" > release.env
     - base="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/retroterm/$tag"
     - links="[]"
     - |
@@ -176,6 +178,39 @@ release:
     - |
       curl --fail-with-body -sS -H "JOB-TOKEN: $CI_JOB_TOKEN" -H "Content-Type: application/json" \
         --data @release.json "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
+  artifacts:
+    reports:
+      dotenv: release.env
+
+# The same Release on the GitHub mirror, with the packages uploaded to it.
+# The commit is already on GitHub (the push mirror carries every push), so
+# the Release makes the tag there if the mirror hasn't brought it over yet;
+# GitLab's tag replaces it at the next mirror sync. GH_TOKEN is a protected,
+# masked CI/CD variable, readable on main and on protected v* tags.
+github-release:
+  stage: release
+  image: alpine:3
+  needs: [release, linux, windows, macos]
+  interruptible: false
+  rules:
+    - if: $GH_TOKEN == null || $GH_TOKEN == ""
+      when: never
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    GH_REPO: briannippert/retroTerm
+  script:
+    - apk add --no-cache github-cli >/dev/null
+    - tag="${CI_COMMIT_TAG:-$RELEASE_TAG}"
+    - test -n "$tag"
+    - |
+      if gh release view "$tag" >/dev/null 2>&1; then
+        gh release upload "$tag" dist/* --clobber
+      else
+        gh release create "$tag" dist/* --target "$CI_COMMIT_SHA" \
+          --title "retroTerm $tag" \
+          --notes "retroTerm $tag for Linux (.deb, .tar.gz), macOS (universal .dmg) and Windows (.zip)."
+      fi
 
 # GitLab Pages: the project website, built from docs/ on the default branch.
 # Links in docs/index.html use @PROJECT_URL@, filled in here.
