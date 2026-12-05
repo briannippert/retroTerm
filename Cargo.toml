@@ -13,6 +13,7 @@ cpal = "0.18.2"
 dirs = "7.0.0"
 env_logger = "0.11.12"
 log = "0.4.35"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 png = "0.18.1"
 pollster = "1.0.3"
 serde = { version = "1.0.229", features = ["derive"] }

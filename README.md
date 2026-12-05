@@ -27,7 +27,7 @@ cargo run --release -- --phosphor amber
 cargo run --release -- -e htop
 ```
 
-On Linux, building needs the ALSA headers for sound: `sudo apt install libasound2-dev pkg-config` (Debian/Ubuntu).
+On Linux, building needs the ALSA headers for sound and libclang for the webcam bindings: `sudo apt install libasound2-dev pkg-config libclang-dev` (Debian/Ubuntu).
 
 The default font is the IBM VGA 8x16 font from the Oldschool PC Font pack (`/usr/share/fonts/pc/Px_IBM_VGA8.ttf`). If that isn't installed, retroTerm falls back to DejaVu Sans Mono. See `config.example.toml` for all settings. The config lives at `~/.config/retroterm/config.toml` on Linux (see [Platforms](#platforms) for macOS and Windows).
 
@@ -100,9 +100,15 @@ When more than one tab is open, the top row becomes a tab bar. Click a tab to sw
 
 * **Degauss** (Ctrl+Shift+D, or Effects → Degauss): the picture shakes and rainbow blotches swirl and fade over about two seconds, the way a monitor's degaussing coil did, with the matching "bwong".
 * **Custom phosphor:** pick any hue and saturation from the Phosphor menu. It works like the other mono phosphors.
-* **Saved looks:** save your tuned settings as named looks in the Presets menu. They're stored as `[[look]]` tables in the config; you can rename them there.
+* **Saved looks:** save your tuned settings as named looks in the Presets menu. **Save current look...** asks for a name in a bar at the bottom of the screen (Enter saves, Esc cancels), and **Rename this look...** renames the selected one. They're stored as `[[look]]` tables in the config.
 * **Tube** (Effects → Tube): choose the color mask (aperture grille, slot mask or shadow mask) and the glass shape (spherical, or flat-vertical like a Trinitron).
 * **Beam simulation** (Effects → Tube, 120 Hz+ displays only): each 60 Hz frame is split across your display's refreshes, and only the band the electron beam just swept lights up. A bright pixel spills into the following refreshes, so each frame still averages to the right brightness. This brings back a real CRT's motion clarity and 60 Hz flicker. It needs a steady frame rate, and it's off for screenshots.
+* **Warm-up** (Effects → Warm-up drift, on by default): for the first 15 seconds or so after power-on, the picture is dimmer, a little small, soft and misconverged, and settles as the tube warms.
+* **Mode switches** (Effects → Mode-switch clunk, on by default): changing the text size or text mode, going fullscreen, or finishing a window resize clicks a relay the way a monitor did when the video mode changed. The picture blanks for a moment, then rolls and tears before it locks on.
+* **Monitor controls** (Effects → Monitor controls): tilt, pincushion and trapezoid, like the adjustment knobs on a real monitor, with **Reset geometry**. Mouse selection follows them. Presets don't change them.
+* **Signal** (Effects → Signal): **Ghosting** adds a faint, soft echo to the right, like a long or mismatched cable, and **Smear** makes bright strokes trail to the right, like a video amplifier running out of bandwidth. On the color phosphor, **Composite color** blurs color sideways and adds the crawling dots seen along color edges.
+* **Room & glass** (Effects → Room & glass): **Room light** brings the room into the picture: blacks turn the gray-green of the phosphor coating, the curved glass reflects the room faintly (more toward the edges), and the bezel picks up the light. **Dust & smudges** puts specks and smudges on the glass, lit by the picture behind them and the room in front. With **Room from webcam** on, the reflection and the light's color come from your webcam instead of a stand-in room. Each frame is shrunk to a mirrored 64x36 image straight away, a couple of times a second; nothing else is kept, and nothing is saved or sent. Your camera's light stays on while it's in use. On macOS, the app asks for camera access the first time.
+* **Text mode** (Effects → Text mode): **VGA** (16 lines per character), **EGA** (14) or **CGA** (8) draw each character with that many rows of hard-edged pixels, scaled up, the way a character ROM did. The scanlines then line up one per pixel row.
 * **Burn-in** (Effects slider, off by default): text that stays in one place for minutes slowly burns into the phosphor. It shows as a faint ghost after the screen changes, and heals over about half an hour. It builds while the window is idle, too. Turning the slider up makes ghosts more visible. Saved looks and presets don't change it.
 
 ## Screen saver
@@ -125,7 +131,8 @@ retroTerm makes the noises an old monitor made. All of them are synthesized in c
 * **Power off:** a falling zap as the picture collapses.
 * **Bell:** a PC-speaker square-wave beep. A burst of bells beeps once.
 * **Key clicks** (off by default): a short mechanical click for each key you type.
-* **CRT hum** (off by default): the steady high-pitched whine of a running set, from the flyback transformer at the 15.7 kHz line rate, plus a faint mains buzz. It fades in and out, and follows the volume setting.
+* **CRT hum** (off by default): the steady high-pitched whine of a running set, from the flyback transformer at the 15.7 kHz line rate, plus a faint mains buzz. It fades in and out, and follows the volume setting. Like a real flyback, it works harder on a bright picture: a white screen makes it louder and a touch lower, and a sudden jump in brightness gives a little static tick from the glass.
+* **Mode switch:** a relay clacks twice as the picture re-syncs (see [CRT extras](#crt-extras)).
 
 The **Sound** submenu turns sound effects, key clicks and the CRT hum on or off, sets the volume (Quiet, Medium or Loud) and has a **Test sound** button that plays a degauss "bwong". These choices are saved with your other settings, under `[sound]`. retroTerm opens the audio device only when the first sound plays, and pauses it when nothing is playing (the hum keeps it open while it's on). If there's no audio device, it stays silent.
 
@@ -147,8 +154,8 @@ Hold **Ctrl** over a URL to underline it, then **Ctrl+click** to open it in your
 * **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
 * **Menu:** right-click (Shift+right-click in mouse-aware apps), or press Ctrl+Shift+M or the Menu key to open it at the text cursor. It has cascading submenus:
   * **Phosphor:** green, amber, white, custom or color, with color swatches, and CRT effects on/off. Hue and saturation sliders set the custom phosphor; moving either one switches to it.
-  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, convergence, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus the **Tube** submenu, **Degauss**, animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
-  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, followed by your own saved looks. A dot marks the one your settings match. **Save current look** adds your current settings as "My look 1", "My look 2" and so on (up to 9). **Delete this look** removes the selected one.
+  * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, convergence, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus the **Tube**, **Monitor controls**, **Signal**, **Room & glass** and **Text mode** submenus, **Degauss**, animation, warm-up and mode-switch toggles, and a reset. Drag or click a bar, scroll over it, or use ←/→.
+  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, followed by your own saved looks. A dot marks the one your settings match. **Save current look...** saves your current settings under a name you type (up to 9 looks). **Rename this look...** and **Delete this look** work on the selected one.
   * **View:** text size, fullscreen and the screen saver. In fullscreen there's no bezel and the picture fills the whole screen.
   * **Sound:** sound effects, key clicks, CRT hum, volume and a test sound.
   * **New window, Save settings, About.** Save settings writes the current look, text size and window size to your config file, keeping your comments. You rarely need it: when you quit, retroTerm writes back anything you changed, so the next launch starts where you left off. Settings you didn't touch, including one-off flags like `--phosphor`, aren't saved.

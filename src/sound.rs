@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,11 @@ pub enum Sound {
     KeyClick(u8),
     /// The "bwong" of a degaussing coil.
     Degauss,
+    /// A monitor changing video mode: a relay clack, then a softer one as
+    /// the deflection locks on.
+    Relay,
+    /// A static tick from the glass when the picture suddenly brightens.
+    Tick,
 }
 
 /// Distinct key-click variants, so typing doesn't sound like a loop.
@@ -73,6 +79,8 @@ pub fn synth(sound: Sound, rate: f32) -> Vec<f32> {
         Sound::Bell => 0.16,
         Sound::KeyClick(_) => 0.035,
         Sound::Degauss => 1.8,
+        Sound::Relay => 0.3,
+        Sound::Tick => 0.03,
     };
     let n = (secs * rate) as usize;
     let mut out = Vec::with_capacity(n);
@@ -149,6 +157,25 @@ pub fn synth(sound: Sound, rate: f32) -> Vec<f32> {
                 let env = ramp(t, 0.01, 0.06) * (-t * 2.4).exp();
                 clunk + buzz * 0.32 * wobble * env
             }
+            Sound::Relay => {
+                // Two clacks: band-passed noise with a woody 300 Hz knock.
+                let clack = |t0: f32, amp: f32, noise: &mut Noise| {
+                    if t < t0 {
+                        return 0.0;
+                    }
+                    let d = t - t0;
+                    let knock = (TAU * 300.0 * d).sin() * (-d * 90.0).exp();
+                    (noise.next() * 0.8 + knock) * (-d * 160.0).exp() * amp
+                };
+                let x = clack(0.0, 0.8, &mut noise) + clack(0.14, 0.45, &mut noise);
+                lp.run(x) - lp2.run(x) * 0.5
+            }
+            Sound::Tick => {
+                // A dry electrostatic crack, mostly treble.
+                let x = noise.next();
+                let hp = x - lp.run(x);
+                hp * (-t * 300.0).exp() * 0.7
+            }
         };
         out.push(s);
     }
@@ -209,6 +236,10 @@ struct Voice {
     step: f32,
     /// Plays until faded out to silence.
     looped: bool,
+    /// Looped voices only: position in samples (fractional, for the pitch
+    /// change under load) and the smoothed load.
+    fpos: f64,
+    load: f32,
 }
 
 impl Voice {
@@ -220,6 +251,8 @@ impl Voice {
             target: gain,
             step: 0.0,
             looped: false,
+            fpos: 0.0,
+            load: 0.0,
         }
     }
 
@@ -233,20 +266,38 @@ impl Voice {
 }
 
 /// Mix `voices` into an interleaved buffer with `channels` channels,
-/// dropping finished voices.
-fn mix<T: SizedSample + FromSample<f32>>(out: &mut [T], channels: usize, voices: &mut Vec<Voice>) {
+/// dropping finished voices. `load` (0..1, the picture's brightness) works
+/// on looped voices like the beam current on a flyback transformer: a
+/// brighter picture makes the hum louder and a touch lower.
+fn mix<T: SizedSample + FromSample<f32>>(
+    out: &mut [T],
+    channels: usize,
+    voices: &mut Vec<Voice>,
+    load: f32,
+) {
     for frame in out.chunks_mut(channels) {
         let mut acc = 0.0f32;
         for v in voices.iter_mut() {
-            if v.looped && v.pos >= v.samples.len() {
-                v.pos = 0;
-            }
-            if let Some(s) = v.samples.get(v.pos) {
-                v.gain = if v.gain < v.target {
-                    (v.gain + v.step).min(v.target)
-                } else {
-                    (v.gain - v.step).max(v.target)
-                };
+            v.gain = if v.gain < v.target {
+                (v.gain + v.step).min(v.target)
+            } else {
+                (v.gain - v.step).max(v.target)
+            };
+            if v.looped {
+                let n = v.samples.len();
+                if n == 0 {
+                    continue;
+                }
+                v.load += (load - v.load) * 0.0005;
+                let i = v.fpos as usize % n;
+                let frac = (v.fpos - v.fpos.floor()) as f32;
+                let s = v.samples[i] + (v.samples[(i + 1) % n] - v.samples[i]) * frac;
+                acc += s * v.gain * (1.0 + 0.7 * v.load);
+                v.fpos += 1.0 - 0.005 * v.load as f64;
+                if v.fpos >= n as f64 {
+                    v.fpos -= n as f64;
+                }
+            } else if let Some(s) = v.samples.get(v.pos) {
                 acc += s * v.gain;
                 v.pos += 1;
             }
@@ -262,6 +313,8 @@ struct Output {
     stream: cpal::Stream,
     rate: f32,
     voices: Arc<Mutex<Vec<Voice>>>,
+    /// The picture's brightness (f32 bits), read by the audio thread.
+    load: Arc<AtomicU32>,
     playing: bool,
 }
 
@@ -274,18 +327,21 @@ impl Output {
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let voices: Arc<Mutex<Vec<Voice>>> = Arc::default();
+        let load: Arc<AtomicU32> = Arc::default();
+        let (v, l) = (voices.clone(), load.clone());
         let stream = match format {
-            SampleFormat::F32 => build::<f32>(&device, &config, voices.clone()),
-            SampleFormat::I16 => build::<i16>(&device, &config, voices.clone()),
-            SampleFormat::U16 => build::<u16>(&device, &config, voices.clone()),
-            SampleFormat::I32 => build::<i32>(&device, &config, voices.clone()),
-            SampleFormat::F64 => build::<f64>(&device, &config, voices.clone()),
+            SampleFormat::F32 => build::<f32>(&device, &config, v, l),
+            SampleFormat::I16 => build::<i16>(&device, &config, v, l),
+            SampleFormat::U16 => build::<u16>(&device, &config, v, l),
+            SampleFormat::I32 => build::<i32>(&device, &config, v, l),
+            SampleFormat::F64 => build::<f64>(&device, &config, v, l),
             other => anyhow::bail!("unsupported sample format {other}"),
         }?;
         Ok(Output {
             stream,
             rate: config.sample_rate as f32,
             voices,
+            load,
             playing: false,
         })
     }
@@ -295,6 +351,7 @@ fn build<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     voices: Arc<Mutex<Vec<Voice>>>,
+    load: Arc<AtomicU32>,
 ) -> anyhow::Result<cpal::Stream> {
     let channels = config.channels as usize;
     let stream = device.build_output_stream(
@@ -302,7 +359,10 @@ fn build<T: SizedSample + FromSample<f32>>(
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
             // Never block the audio thread: on contention, one buffer of silence.
             match voices.try_lock() {
-                Ok(mut v) => mix(data, channels, &mut v),
+                Ok(mut v) => {
+                    let load = f32::from_bits(load.load(Ordering::Relaxed));
+                    mix(data, channels, &mut v, load)
+                }
                 Err(_) => data.iter_mut().for_each(|s| *s = T::from_sample(0.0f32)),
             }
         },
@@ -413,6 +473,8 @@ impl Audio {
                     target,
                     step: 1.0 / (HUM_FADE.as_secs_f32() * rate),
                     looped: true,
+                    fpos: 0.0,
+                    load: 0.0,
                 }),
                 None => {}
             }
@@ -422,6 +484,14 @@ impl Audio {
         } else {
             let end = Instant::now() + HUM_FADE + Duration::from_millis(250);
             self.busy_until = self.busy_until.max(end);
+        }
+    }
+
+    /// Tell the hum how bright the picture is (0..1).
+    pub fn set_load(&self, level: f32) {
+        if let Some(out) = &self.out {
+            out.load
+                .store(level.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -442,12 +512,14 @@ impl Audio {
 mod tests {
     use super::*;
 
-    const ALL: [Sound; 5] = [
+    const ALL: [Sound; 7] = [
         Sound::PowerOn,
         Sound::PowerOff,
         Sound::Bell,
         Sound::KeyClick(0),
         Sound::Degauss,
+        Sound::Relay,
+        Sound::Tick,
     ];
 
     #[test]
@@ -488,13 +560,13 @@ mod tests {
             Voice::once(vec![0.5, 0.5, 0.5, 0.5].into(), 1.0),
         ];
         let mut buf = [0.0f32; 6]; // 3 stereo frames
-        mix(&mut buf, 2, &mut voices);
+        mix(&mut buf, 2, &mut voices, 0.0);
         assert!((buf[0] - 1.0f32.tanh()).abs() < 1e-6);
         assert_eq!(buf[0], buf[1], "both channels get the same sample");
         assert!((buf[4] - 0.5f32.tanh()).abs() < 1e-6);
         assert_eq!(voices.len(), 1, "the short voice is done");
         let mut buf = [0i16; 4];
-        mix(&mut buf, 1, &mut voices);
+        mix(&mut buf, 1, &mut voices, 0.0);
         assert!(buf[0] > 0 && buf[1] == 0);
         assert!(voices.is_empty());
     }
@@ -527,15 +599,38 @@ mod tests {
             target: 0.5,
             step: 0.25,
             looped: true,
+            fpos: 0.0,
+            load: 0.0,
         }];
         let mut buf = [0.0f32; 8];
-        mix(&mut buf, 1, &mut voices);
+        mix(&mut buf, 1, &mut voices, 0.0);
         assert!((buf[0] - 0.25f32.tanh()).abs() < 1e-6, "fading in");
         assert!((buf[7] - 0.5f32.tanh()).abs() < 1e-6, "full, past the wrap");
         assert_eq!(voices.len(), 1);
         voices[0].target = 0.0;
-        mix(&mut buf, 1, &mut voices);
+        mix(&mut buf, 1, &mut voices, 0.0);
         assert!(buf[1] == 0.0, "faded out");
         assert!(voices.is_empty(), "and dropped");
+    }
+
+    #[test]
+    fn load_makes_the_hum_louder() {
+        let hum = || Voice {
+            samples: vec![0.1; 64].into(),
+            pos: 0,
+            gain: 1.0,
+            target: 1.0,
+            step: 0.0,
+            looped: true,
+            fpos: 0.0,
+            load: 0.0,
+        };
+        let run = |load| {
+            let mut voices = vec![hum()];
+            let mut buf = vec![0.0f32; 48_000];
+            mix(&mut buf, 1, &mut voices, load);
+            buf[47_999]
+        };
+        assert!(run(1.0) > run(0.0) * 1.5);
     }
 }

@@ -15,10 +15,20 @@ pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// How much of the window the bezel takes: >1 shrinks the tube face.
 pub const OVERSCAN: f32 = 1.045;
 
-/// Barrel mapping from window uv to screen-texture uv. Mirrors `barrel`
+/// The monitor's geometry controls (each -1..1) and the window's aspect
+/// ratio, which tilt needs to rotate without skewing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Geometry {
+    pub tilt: f32,
+    pub pincushion: f32,
+    pub trapezoid: f32,
+    pub aspect: f32,
+}
+
+/// Barrel mapping from window uv to screen-texture uv. Mirrors `crt_map`
 /// in crt.wgsl so mouse picking lands on the glyph the user sees. A
 /// cylindrical (flat-vertical) tube only bows the horizontal lines.
-pub fn crt_map(uv: [f32; 2], k: f32, overscan: f32, cylindrical: bool) -> [f32; 2] {
+pub fn crt_map(uv: [f32; 2], k: f32, overscan: f32, cylindrical: bool, geo: Geometry) -> [f32; 2] {
     let dx = uv[0] * 2.0 - 1.0;
     let dy = uv[1] * 2.0 - 1.0;
     let wx = if cylindrical {
@@ -27,6 +37,13 @@ pub fn crt_map(uv: [f32; 2], k: f32, overscan: f32, cylindrical: bool) -> [f32; 
         dx * (1.0 + k * dy * dy)
     };
     let wy = dy * (1.0 + k * dx * dx);
+    // Geometry controls, as in `geometry` in crt.wgsl.
+    let wx = wx * (1.0 + geo.trapezoid * 0.05 * wy) * (1.0 + geo.pincushion * 0.04 * wy * wy);
+    let a = geo.tilt * 0.02;
+    let asp = if geo.aspect > 0.0 { geo.aspect } else { 1.0 };
+    let qx = wx * asp;
+    let (rx, ry) = (qx * a.cos() - wy * a.sin(), qx * a.sin() + wy * a.cos());
+    let (wx, wy) = (rx / asp, ry);
     [wx * 0.5 * overscan + 0.5, wy * 0.5 * overscan + 0.5]
 }
 
@@ -214,6 +231,11 @@ impl Renderer {
         })
     }
 
+    /// Replace the room image reflected in the glass (see `crt::ROOM_SIZE`).
+    pub fn set_room(&self, rgba: &[u8]) {
+        self.post.set_room(&self.queue, rgba);
+    }
+
     /// Whether the swapchain encodes sRGB itself.
     pub fn srgb_output(&self) -> bool {
         self.surface_config.format.is_srgb()
@@ -388,21 +410,46 @@ mod tests {
 
     #[test]
     fn crt_map_fixed_points() {
-        let c = crt_map([0.5, 0.5], 0.1, 1.0, false);
+        let c = crt_map([0.5, 0.5], 0.1, 1.0, false, Geometry::default());
         assert!((c[0] - 0.5).abs() < 1e-6 && (c[1] - 0.5).abs() < 1e-6);
         // Edge midpoints are not bent without overscan.
-        let e = crt_map([1.0, 0.5], 0.1, 1.0, false);
+        let e = crt_map([1.0, 0.5], 0.1, 1.0, false, Geometry::default());
         assert!((e[0] - 1.0).abs() < 1e-6 && (e[1] - 0.5).abs() < 1e-6);
         // Corners bulge outward.
-        let k = crt_map([1.0, 1.0], 0.1, 1.0, false);
+        let k = crt_map([1.0, 1.0], 0.1, 1.0, false, Geometry::default());
         assert!(k[0] > 1.0 && k[1] > 1.0);
         // Symmetric.
-        let a = crt_map([0.2, 0.3], 0.1, OVERSCAN, false);
-        let b = crt_map([0.8, 0.7], 0.1, OVERSCAN, false);
+        let a = crt_map([0.2, 0.3], 0.1, OVERSCAN, false, Geometry::default());
+        let b = crt_map([0.8, 0.7], 0.1, OVERSCAN, false, Geometry::default());
         assert!((a[0] + b[0] - 1.0).abs() < 1e-5 && (a[1] + b[1] - 1.0).abs() < 1e-5);
         // A cylindrical tube keeps vertical lines straight.
-        let cyl = crt_map([1.0, 1.0], 0.1, 1.0, true);
+        let cyl = crt_map([1.0, 1.0], 0.1, 1.0, true, Geometry::default());
         assert!((cyl[0] - 1.0).abs() < 1e-6 && cyl[1] > 1.0);
+    }
+
+    #[test]
+    fn geometry_controls_move_the_picture() {
+        let geo = |tilt, pincushion, trapezoid| Geometry {
+            tilt,
+            pincushion,
+            trapezoid,
+            aspect: 1.6,
+        };
+        let at = |uv, g| crt_map(uv, 0.0, 1.0, false, g);
+        // Neutral controls change nothing.
+        let n = at([0.9, 0.2], geo(0.0, 0.0, 0.0));
+        assert!((n[0] - 0.9).abs() < 1e-6 && (n[1] - 0.2).abs() < 1e-6);
+        // Trapezoid: the top and bottom edges differ in width.
+        let top = at([1.0, 0.0], geo(0.0, 0.0, 1.0));
+        let bottom = at([1.0, 1.0], geo(0.0, 0.0, 1.0));
+        assert!(top[0] < 1.0 && bottom[0] > 1.0);
+        // Pincushion: the corners move, the edge middles don't.
+        assert!(at([1.0, 0.0], geo(0.0, 1.0, 0.0))[0] > 1.0);
+        assert!((at([1.0, 0.5], geo(0.0, 1.0, 0.0))[0] - 1.0).abs() < 1e-6);
+        // Tilt: the center stays, an edge point turns.
+        let c = at([0.5, 0.5], geo(1.0, 0.0, 0.0));
+        assert!((c[0] - 0.5).abs() < 1e-6 && (c[1] - 0.5).abs() < 1e-6);
+        assert!(at([1.0, 0.5], geo(1.0, 0.0, 0.0))[1] > 0.5);
     }
 
     #[test]

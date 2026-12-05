@@ -10,7 +10,7 @@ use crate::input::{self, hk};
 
 use crate::config::{
     CrtConfig, Look, MaskType, Param, Phosphor, Preset, SaverKind, ScreensaverConfig, SoundConfig,
-    TubeShape,
+    TextMode, TubeShape,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,6 +26,12 @@ pub enum Action {
     MaskType(MaskType),
     TubeShape(TubeShape),
     ToggleBeamSim,
+    ToggleWarmUp,
+    ToggleModeSwitch,
+    ToggleComposite,
+    ToggleWebcam,
+    TextMode(TextMode),
+    ResetGeometry,
     ResetEffects,
     SetParam(Param, f32),
     Preset(Preset),
@@ -55,6 +61,7 @@ pub enum Action {
     /// Apply saved look N.
     Look(usize),
     SaveLook,
+    RenameLook,
     DeleteLook,
     Saver(SaverKind),
     SaverMinutes(u32),
@@ -76,6 +83,10 @@ pub enum PanelId {
     Phosphor,
     Effects,
     Tube,
+    Monitor,
+    Signal,
+    Room,
+    TextMode,
     Presets,
     View,
     Sound,
@@ -316,8 +327,10 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
             ("Phosphor".into(), items)
         }
         PanelId::Effects => {
+            // Signal sliders and dust have their own submenus.
             let mut items: Vec<Item> = Param::ALL
                 .iter()
+                .filter(|p| !Param::SIGNAL.contains(p) && **p != Param::Dust)
                 .chain([&Param::BurnIn])
                 .map(|&p| Item::Slider {
                     param: p,
@@ -325,10 +338,15 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 })
                 .collect();
             items.push(Item::Separator);
-            items.push(Item::Submenu {
-                label: "Tube",
-                id: PanelId::Tube,
-            });
+            for (label, id) in [
+                ("Tube", PanelId::Tube),
+                ("Monitor controls", PanelId::Monitor),
+                ("Signal", PanelId::Signal),
+                ("Room & glass", PanelId::Room),
+                ("Text mode", PanelId::TextMode),
+            ] {
+                items.push(Item::Submenu { label, id });
+            }
             items.push(action("Degauss", hk!("D"), Action::Degauss));
             items.push(marked(
                 "Animate flicker & noise",
@@ -341,6 +359,18 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 "",
                 Action::TogglePowerOn,
                 Mark::Check(crt.power_on),
+            ));
+            items.push(marked(
+                "Warm-up drift",
+                "",
+                Action::ToggleWarmUp,
+                Mark::Check(crt.warm_up),
+            ));
+            items.push(marked(
+                "Mode-switch clunk",
+                "",
+                Action::ToggleModeSwitch,
+                Mark::Check(crt.mode_switch),
             ));
             items.push(action("Reset to defaults", "", Action::ResetEffects));
             ("Effects".into(), items)
@@ -383,6 +413,72 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
             ));
             ("Tube".into(), items)
         }
+        PanelId::Monitor => {
+            let mut items: Vec<Item> = Param::MONITOR
+                .iter()
+                .map(|&p| Item::Slider {
+                    param: p,
+                    value: p.get(crt),
+                })
+                .collect();
+            items.push(Item::Separator);
+            items.push(action("Reset geometry", "", Action::ResetGeometry));
+            ("Monitor controls".into(), items)
+        }
+        PanelId::Signal => {
+            let mut items: Vec<Item> = Param::SIGNAL
+                .iter()
+                .map(|&p| Item::Slider {
+                    param: p,
+                    value: p.get(crt),
+                })
+                .collect();
+            items.push(Item::Separator);
+            items.push(with_enabled(
+                marked(
+                    "Composite color",
+                    "",
+                    Action::ToggleComposite,
+                    Mark::Check(crt.composite),
+                ),
+                !crt.phosphor.is_mono(),
+            ));
+            ("Signal".into(), items)
+        }
+        PanelId::Room => {
+            let items = vec![
+                Item::Slider {
+                    param: Param::RoomLight,
+                    value: crt.room_light,
+                },
+                Item::Slider {
+                    param: Param::Dust,
+                    value: crt.dust,
+                },
+                Item::Separator,
+                marked(
+                    "Room from webcam",
+                    "",
+                    Action::ToggleWebcam,
+                    Mark::Check(crt.webcam),
+                ),
+            ];
+            ("Room & glass".into(), items)
+        }
+        PanelId::TextMode => (
+            "Text mode".into(),
+            TextMode::ALL
+                .iter()
+                .map(|&m| {
+                    marked(
+                        m.label(),
+                        "",
+                        Action::TextMode(m),
+                        Mark::Radio(crt.text_mode == m),
+                    )
+                })
+                .collect(),
+        ),
         PanelId::Presets => {
             let mut items: Vec<Item> = Preset::ALL
                 .iter()
@@ -402,12 +498,17 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 }),
             );
             items.push(with_enabled(
-                action("Save current look", "", Action::SaveLook),
+                action("Save current look...", "", Action::SaveLook),
                 ctx.looks.len() < MAX_LOOKS && !ctx.looks.iter().any(|l| l.matches(crt)),
+            ));
+            let current = ctx.looks.iter().any(|l| l.matches(crt));
+            items.push(with_enabled(
+                action("Rename this look...", "", Action::RenameLook),
+                current,
             ));
             items.push(with_enabled(
                 action("Delete this look", "", Action::DeleteLook),
-                ctx.looks.iter().any(|l| l.matches(crt)),
+                current,
             ));
             ("Presets".into(), items)
         }

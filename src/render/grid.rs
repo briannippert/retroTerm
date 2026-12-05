@@ -132,6 +132,28 @@ pub struct FrameCells {
     pub clear: [f32; 4],
 }
 
+impl FrameCells {
+    /// Rough average brightness of the frame (0..1) for a `w`x`h` px
+    /// screen: background rects at full area, glyphs at about a third of
+    /// their box, since that's how much of a cell a character's strokes
+    /// cover. Cheap enough to run every frame on the CPU.
+    pub fn picture_level(&self, w: f32, h: f32) -> f32 {
+        let total = (w * h).max(1.0);
+        let luma = |c: &[f32; 4]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * c[3];
+        let area = |r: &[f32; 4]| (r[2] * r[3]).max(0.0);
+        let (mut lit, mut covered) = (0.0, 0.0);
+        for i in &self.bg {
+            lit += area(&i.rect) * luma(&i.color);
+            covered += area(&i.rect);
+        }
+        for i in &self.fg {
+            lit += area(&i.rect) * luma(&i.color) * 0.33;
+        }
+        let rest = (1.0 - covered / total).max(0.0);
+        (lit / total + rest * luma(&self.clear)).clamp(0.0, 1.0)
+    }
+}
+
 /// Search hits and the hovered link, in grid points.
 #[derive(Default)]
 pub struct Marks<'a> {
@@ -761,5 +783,40 @@ impl GridPipeline {
             pass.set_vertex_buffer(0, self.instances.slice(..));
             pass.draw(0..4, 0..total as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_level_tracks_lit_area() {
+        let inst = |rect, v| Instance {
+            rect,
+            uv: [0.0; 4],
+            color: [v, v, v, 1.0],
+            kind: 0.0,
+        };
+        let dark = FrameCells {
+            bg: Vec::new(),
+            fg: Vec::new(),
+            clear: [0.0, 0.0, 0.0, 1.0],
+        };
+        assert_eq!(dark.picture_level(100.0, 100.0), 0.0);
+        // A white background over half the screen.
+        let half = FrameCells {
+            bg: vec![inst([0.0, 0.0, 100.0, 50.0], 1.0)],
+            ..dark
+        };
+        assert!((half.picture_level(100.0, 100.0) - 0.5).abs() < 1e-5);
+        // Text counts for less than its boxes.
+        let text = FrameCells {
+            bg: Vec::new(),
+            fg: vec![inst([0.0, 0.0, 100.0, 100.0], 1.0)],
+            clear: [0.0, 0.0, 0.0, 1.0],
+        };
+        let l = text.picture_level(100.0, 100.0);
+        assert!(l > 0.2 && l < 0.5, "{l}");
     }
 }

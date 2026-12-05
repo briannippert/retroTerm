@@ -258,8 +258,11 @@
       <div class="card"><h3>The full tube</h3><p>All in linear light: scanlines that swell with brightness, aperture-grille, slot or shadow masks on color tubes, misconvergence, glow plus halation, a hum bar rolling at the mains beat, sync jitter and a glass reflection.</p></div>
       <div class="card"><h3>Real phosphors</h3><p>Afterglow follows each phosphor's own decay curve: amber has a long tail, and on a color tube blue fades first. On 120 Hz+ displays, beam simulation draws a rolling 60 Hz scan.</p></div>
       <div class="card"><h3>Phosphors</h3><p>Green, amber, paper white, full color, or a custom phosphor in any hue you like. <kbd>Ctrl+Shift+P</kbd> cycles through them.</p></div>
-      <div class="card"><h3>Live tuning</h3><p>Right-click for a cascading menu of live sliders for every effect, built-in presets, and up to nine of your own saved looks.</p></div>
+      <div class="card"><h3>Live tuning</h3><p>Right-click for a cascading menu of live sliders for every effect, built-in presets, and up to nine of your own named looks.</p></div>
       <div class="card"><h3>Degauss</h3><p><kbd>Ctrl+Shift+D</kbd> shakes the picture, swirls rainbow blotches across it, and plays the matching “bwong”.</p></div>
+      <div class="card"><h3>Your room in the glass</h3><p>Room light grays the blacks and lights the bezel, and the curved glass reflects the room, optionally from your webcam as a tiny blurred view. Add dust and smudges if you like.</p></div>
+      <div class="card"><h3>A set that's alive</h3><p>The tube warms up after power-on, a relay clunks and the picture rolls into sync on mode changes, and the flyback whine works harder on a bright screen.</p></div>
+      <div class="card"><h3>Knobs and cables</h3><p>Tilt, pincushion and trapezoid controls; cable ghosting and amplifier smear; composite color bleed with dot crawl; and VGA, EGA or CGA text modes with one scanline per pixel row.</p></div>
       <div class="card"><h3>Burn-in</h3><p>Optional. Text that stays put for minutes slowly burns into the phosphor and heals over about half an hour.</p></div>
       <div class="card"><h3>Synthesized sound</h3><p>Relay thunk and mains hum at power-on, a zap at power-off, a PC-speaker bell, optional key clicks and an optional flyback whine. No audio files; it's all generated in code.</p></div>
       <div class="card"><h3>Screen savers</h3><p>A starfield, character rain, a bouncing logo or a blank tube, all drawn as text inside the CRT.</p></div>
@@ -316,8 +319,8 @@
     <div class="two">
       <div>
         <h3>Build from source</h3>
-<pre><code><span class="c"># Debian/Ubuntu needs ALSA headers for sound</span>
-<span class="p">$ </span>sudo apt install libasound2-dev pkg-config
+<pre><code><span class="c"># Debian/Ubuntu needs ALSA headers for sound and libclang for the webcam</span>
+<span class="p">$ </span>sudo apt install libasound2-dev pkg-config libclang-dev
 
 <span class="p">$ </span>git clone @PROJECT_URL@.git
 <span class="p">$ </span>cd retroTerm

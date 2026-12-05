@@ -50,8 +50,12 @@ pub struct FontRaster {
     pub cell_w: f32,
     pub cell_h: f32,
     ascent: f32,
-    /// Keyed by (char, style, pixel size) so several text sizes share one atlas.
-    cache: HashMap<(char, Style, u16), Option<Glyph>>,
+    /// Keyed by (char, style, pixel size, text-mode rows) so several text
+    /// sizes and modes share one atlas.
+    cache: HashMap<(char, Style, u16, u8), Option<Glyph>>,
+    /// Text mode: terminal glyphs are drawn with this many pixel rows and
+    /// scaled up blocky. None draws them at full resolution.
+    text_rows: Option<u32>,
     pub pixels: Vec<u8>,
     pub dirty: bool,
     shelf_x: u32,
@@ -85,6 +89,7 @@ impl FontRaster {
             cell_h: 0.0,
             ascent: 0.0,
             cache: HashMap::new(),
+            text_rows: None,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             dirty: true,
             shelf_x: 0,
@@ -127,30 +132,122 @@ impl FontRaster {
         self.dirty = true;
     }
 
-    /// Look up (rasterizing on first use) the glyph for `c` at the
-    /// terminal's text size. `None` = blank.
-    pub fn glyph(&mut self, c: char, style: Style) -> Option<Glyph> {
-        self.glyph_px(c, style, self.px)
+    pub fn text_rows(&self) -> Option<u32> {
+        self.text_rows
     }
 
-    /// Like [`glyph`](Self::glyph) but at an arbitrary pixel size.
+    /// Switch text mode (pixel rows per character, or None for native).
+    pub fn set_text_rows(&mut self, rows: Option<u32>) {
+        if rows != self.text_rows {
+            self.text_rows = rows;
+            self.clear();
+        }
+    }
+
+    /// Look up (rasterizing on first use) the glyph for `c` at the
+    /// terminal's text size, in the current text mode. `None` = blank.
+    pub fn glyph(&mut self, c: char, style: Style) -> Option<Glyph> {
+        self.cached(c, style, self.px, self.text_rows)
+    }
+
+    /// Like [`glyph`](Self::glyph) but at an arbitrary pixel size and always
+    /// at full resolution (for the menu).
     pub fn glyph_px(&mut self, c: char, style: Style, px: f32) -> Option<Glyph> {
-        let key = (c, style, px.round() as u16);
+        self.cached(c, style, px, None)
+    }
+
+    fn cached(&mut self, c: char, style: Style, px: f32, rows: Option<u32>) -> Option<Glyph> {
+        let key = (c, style, px.round() as u16, rows.unwrap_or(0) as u8);
         if let Some(g) = self.cache.get(&key) {
             return *g;
         }
-        let g = match self.rasterize(c, style, px) {
+        let raster = |r: &mut Self| match rows {
+            Some(n) => r.rasterize_text_mode(c, style, px, n),
+            None => r.rasterize(c, style, px),
+        };
+        let g = match raster(self) {
             Ok(g) => g,
             Err(()) => {
                 // Atlas full: start over. Glyphs already emitted this frame
                 // may be wrong for one frame, which is acceptable.
                 log::debug!("glyph atlas full, clearing");
                 self.clear();
-                self.rasterize(c, style, px).unwrap_or(None)
+                raster(self).unwrap_or(None)
             }
         };
         self.cache.insert(key, g);
         g
+    }
+
+    /// The first font that has `c`.
+    fn font_for(&self, c: char) -> Option<&FontVec> {
+        let has = |f: &FontVec| f.glyph_id(c).0 != 0;
+        if has(&self.primary) {
+            Some(&self.primary)
+        } else {
+            self.fallbacks.iter().find(|f| has(f))
+        }
+    }
+
+    /// A text-mode glyph: drawn into a cell `rows` pixels tall, with hard
+    /// on/off pixels like a character ROM, then scaled up blocky to fill
+    /// the real cell. Returned as a whole cell.
+    fn rasterize_text_mode(
+        &mut self,
+        c: char,
+        style: Style,
+        px: f32,
+        rows: u32,
+    ) -> Result<Option<Glyph>, ()> {
+        if c == ' ' || c == '\0' {
+            return Ok(None);
+        }
+        let (cell_w, cell_h, _) = self.metrics(px);
+        let (cw, ch) = (cell_w as u32, cell_h as u32);
+        // Block and braille characters are crisp already.
+        if builtin_glyph(c, 1, 1).is_some() {
+            return self.rasterize(c, style, px);
+        }
+        let low_px = px * rows as f32 / cell_h;
+        let (lcw, _, lasc) = self.metrics(low_px);
+        let (lw, lh) = (lcw as u32, rows);
+        let Some(font) = self.font_for(c) else {
+            return Ok(None);
+        };
+        let glyph = font
+            .glyph_id(c)
+            .with_scale_and_position(PxScale::from(low_px), point(0.0, lasc));
+        let Some(outlined) = font.outline_glyph(glyph) else {
+            return Ok(None);
+        };
+        let b = outlined.px_bounds();
+        let mut low = vec![false; (lw * lh) as usize];
+        outlined.draw(|x, y, cov| {
+            let (cx, cy) = (x as i32 + b.min.x as i32, y as i32 + b.min.y as i32);
+            if cov >= 0.4 && cx >= 0 && cy >= 0 && (cx as u32) < lw && (cy as u32) < lh {
+                low[(cy as u32 * lw + cx as u32) as usize] = true;
+            }
+        });
+        if style.bold {
+            // Character-ROM bold: every pixel doubled one to the right.
+            for y in 0..lh {
+                for x in (1..lw).rev() {
+                    let i = (y * lw + x) as usize;
+                    low[i] = low[i] || low[i - 1];
+                }
+            }
+        }
+        if !low.iter().any(|&p| p) {
+            return Ok(None);
+        }
+        let buf = upscale(&low, lw, lh, cw, ch);
+        let (ax, ay) = self.alloc(cw, ch)?;
+        self.blit(ax, ay, &buf, cw, ch);
+        Ok(Some(Glyph {
+            uv: [ax as f32, ay as f32, (ax + cw) as f32, (ay + ch) as f32],
+            offset: [0.0, 0.0],
+            size: [cw as f32, ch as f32],
+        }))
     }
 
     fn rasterize(&mut self, c: char, style: Style, px: f32) -> Result<Option<Glyph>, ()> {
@@ -171,11 +268,8 @@ impl FontRaster {
             }));
         }
 
-        let has = |f: &FontVec| f.glyph_id(c).0 != 0;
-        let font = if has(&self.primary) {
-            &self.primary
-        } else if let Some(fb) = self.fallbacks.iter().find(|f| has(f)) {
-            fb
+        let font = if let Some(f) = self.font_for(c) {
+            f
         } else {
             // No font has it: leave the cell blank rather than drawing the
             // primary font's "missing glyph" (a '?' in the VGA fonts).
@@ -266,6 +360,21 @@ impl FontRaster {
         self.shelf_h = self.shelf_h.max(h);
         Ok(pos)
     }
+}
+
+/// Nearest-neighbor scale of an on/off `lw`x`lh` bitmap to `w`x`h` coverage.
+fn upscale(low: &[bool], lw: u32, lh: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        let sy = (y * lh / h).min(lh - 1);
+        for x in 0..w {
+            let sx = (x * lw / w).min(lw - 1);
+            if low[(sy * lw + sx) as usize] {
+                out[(y * w + x) as usize] = 255;
+            }
+        }
+    }
+    out
 }
 
 /// Cell-sized bitmaps for braille patterns (U+2800–U+28FF) and block
@@ -374,6 +483,18 @@ mod tests {
             r.glyph_px('█', Style::default(), 16.0).unwrap().size,
             [cw16, ch16]
         );
+    }
+
+    #[test]
+    fn upscale_makes_blocks() {
+        // A 2x2 checker scaled to 4x6: each source pixel becomes a 2x3 block.
+        let low = [true, false, false, true];
+        let out = upscale(&low, 2, 2, 4, 6);
+        assert_eq!(out.iter().filter(|&&v| v == 255).count(), 12);
+        assert_eq!(out[0], 255);
+        assert_eq!(out[2], 0);
+        assert_eq!(out[5 * 4 + 3], 255);
+        assert_eq!(out[5 * 4], 0);
     }
 
     #[test]

@@ -26,10 +26,12 @@ use crate::config::{
 };
 use crate::input::{self, Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
 use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
+use crate::prompt::NamePrompt;
 use crate::render::atlas::FontRaster;
 use crate::render::crt::{CrtUniforms, PersistUniforms};
 use crate::render::grid::{self, CursorStyle, Marks, Palette};
-use crate::render::{Layout, OVERSCAN, Renderer, crt_map};
+use crate::render::{Geometry, Layout, OVERSCAN, Renderer, crt_map};
+use crate::room::{self, CamStatus, Room, Webcam};
 use crate::saver::Saver;
 use crate::search::{self, LinkFinder, Search};
 use crate::session::{Session, SessionOptions, TabId, TermSize, UserEvent};
@@ -189,6 +191,8 @@ struct State {
     menu_link: Option<String>,
     /// Find bar, while open.
     search: Option<Search>,
+    /// Name bar for saving or renaming a look, while open.
+    name_prompt: Option<NamePrompt>,
     links: LinkFinder,
     /// Link under the mouse while Ctrl is held: underlined, Ctrl+click opens.
     hover_link: Option<(Match, String)>,
@@ -228,7 +232,35 @@ struct State {
     screenshot_run: bool,
     /// RETROTERM_BENCH: frame-time benchmark, then exit.
     bench: Option<Bench>,
+    /// When the tube was switched on, while it's still warming up.
+    warm_at: Option<Instant>,
+    /// The last video-mode change (text size, text mode, fullscreen, window
+    /// size), while the picture is still re-syncing.
+    mode_switch_at: Option<Instant>,
+    /// A window resize in progress; the mode switch comes when it settles.
+    resize_at: Option<Instant>,
+    webcam: Option<Webcam>,
+    /// The "waiting for camera permission" message was shown.
+    cam_prompt_shown: bool,
+    /// Webcam frames used so far (the first is shown straight away).
+    cam_frames: u32,
+    /// The room image on the glass now.
+    room: Room,
+    /// The room's average color (linear), for light on the glass.
+    room_avg: [f32; 3],
+    /// Picture level last frame, and the last static tick.
+    picture_level: f32,
+    tick_at: Instant,
 }
+
+/// Warm-up time constant: most of the drift is over in ~15 s.
+const WARM_TAU: f32 = 6.0;
+/// How long a mode switch takes: blank, roll and lock.
+const MODE_SWITCH_SECS: f32 = 1.2;
+/// A resize counts as done when no new size came for this long.
+const RESIZE_SETTLE: Duration = Duration::from_millis(250);
+/// No mode switches this soon after startup (the first resize events).
+const STARTUP_QUIET: Duration = Duration::from_secs(2);
 
 impl App {
     pub fn new(
@@ -327,6 +359,7 @@ impl App {
             menu: None,
             menu_link: None,
             search: None,
+            name_prompt: None,
             links: LinkFinder::new(),
             hover_link: None,
             menu_drag: false,
@@ -353,6 +386,16 @@ impl App {
             exit_now: false,
             screenshot_run: std::env::var_os("RETROTERM_SCREENSHOT").is_some(),
             bench: Bench::from_env(now),
+            warm_at: (self.cfg.crt.enabled && self.cfg.crt.warm_up).then_some(now),
+            mode_switch_at: None,
+            resize_at: None,
+            webcam: None,
+            cam_prompt_shown: false,
+            cam_frames: 0,
+            room: Room::stand_in(),
+            room_avg: [0.0; 3],
+            picture_level: 0.0,
+            tick_at: now,
             screenshot: std::env::var_os("RETROTERM_SCREENSHOT").map(|p| {
                 let delay = std::env::var("RETROTERM_SCREENSHOT_DELAY")
                     .ok()
@@ -367,6 +410,9 @@ impl App {
             .unwrap_or(&self.cfg.shell)
             .clone();
         st.spawn_tab(&first, None)?;
+        st.set_room(Room::stand_in());
+        st.renderer.raster.set_text_rows(st.crt.text_mode.rows());
+        st.relayout();
         if st.power_on_at.is_some() {
             st.play(Sound::PowerOn);
         }
@@ -569,6 +615,88 @@ impl State {
         self.font_px = px.clamp(8.0, 96.0);
         self.renderer.raster.set_size(self.font_px * self.scale);
         self.relayout();
+        self.mode_switch();
+    }
+
+    /// The monitor changes video mode: a relay clicks, the picture blanks
+    /// and then rolls into place.
+    fn mode_switch(&mut self) {
+        let now = Instant::now();
+        if !self.crt.mode_switch
+            || !self.crt.enabled
+            || self.screenshot_run
+            || now - self.start < STARTUP_QUIET
+            || self.power_off_at.is_some()
+        {
+            return;
+        }
+        // Several changes in a row: one clunk, the blank just restarts.
+        let recent = self
+            .mode_switch_at
+            .is_some_and(|t| now - t < Duration::from_millis(500));
+        if !recent {
+            self.play(Sound::Relay);
+        }
+        self.mode_switch_at = Some(now);
+        self.damage();
+    }
+
+    fn set_room(&mut self, room: Room) {
+        self.renderer.set_room(&room.rgba);
+        self.room_avg = room.avg;
+        self.room = room;
+    }
+
+    /// Keep the glyph rasterizer and the webcam in step with the settings,
+    /// whichever way they changed (menu, preset, reset).
+    fn sync_switches(&mut self) {
+        let rows = self.crt.text_mode.rows();
+        if self.renderer.raster.text_rows() != rows {
+            self.renderer.raster.set_text_rows(rows);
+            self.mode_switch();
+            self.damage();
+        }
+        let want_cam = self.crt.webcam && self.crt.enabled && !self.screenshot_run;
+        match (&self.webcam, want_cam) {
+            (None, true) if let Some(why) = room::unavailable_reason() => {
+                self.crt.webcam = false;
+                self.toast(format!("Can't use the webcam: {why}"));
+            }
+            (None, true) => {
+                self.webcam = Some(Webcam::start());
+                self.cam_frames = 0;
+                self.cam_prompt_shown = false;
+                if self.crt.room_light <= 0.0 {
+                    self.crt.room_light = 0.4;
+                }
+                self.toast("Webcam on: only a tiny, blurred view is used".into());
+            }
+            (Some(_), false) => {
+                self.webcam = None;
+                self.set_room(Room::stand_in());
+                self.damage();
+            }
+            _ => {}
+        }
+        if let Some(cam) = &self.webcam {
+            let status = cam.status();
+            if status == CamStatus::AwaitingPermission && !self.cam_prompt_shown {
+                self.cam_prompt_shown = true;
+                self.toast("Waiting for camera permission: answer the macOS prompt".into());
+            } else if let CamStatus::Failed(e) = status {
+                self.webcam = None;
+                self.crt.webcam = false;
+                self.set_room(Room::stand_in());
+                self.toast(format!("Webcam unavailable: {e}"));
+            } else if let Some(room) = cam.take() {
+                // Blend toward the new view over a second or so.
+                let mut shown = self.room.clone();
+                shown.blend_toward(&room, if self.cam_frames == 0 { 1.0 } else { 0.25 });
+                self.cam_frames += 1;
+                self.set_room(shown);
+                self.damage();
+            }
+        }
     }
 
     fn damage(&mut self) {
@@ -606,6 +734,9 @@ impl State {
             || self.menu.as_ref().is_some_and(|m| m.animating(now))
             || self.degauss_at.is_some()
             || self.saver.as_ref().is_some_and(|(s, ..)| s.animated())
+            || (self.crt.enabled && self.warm_at.is_some())
+            || self.mode_switch_at.is_some()
+            || self.resize_at.is_some()
     }
 
     // ------------------------------------------------------------ clipboard
@@ -678,6 +809,11 @@ impl State {
 
         if self.search.is_some() {
             self.search_key(ev);
+            return;
+        }
+
+        if self.name_prompt.is_some() {
+            self.name_key(ev);
             return;
         }
 
@@ -826,12 +962,30 @@ impl State {
                 self.window.set_fullscreen(fs);
                 // Resized usually follows, but not if the size didn't change.
                 self.relayout();
+                self.mode_switch();
+                self.resize_at = None;
             }
             Action::ToggleAnimate => self.crt.animate = !self.crt.animate,
             Action::TogglePowerOn => self.crt.power_on = !self.crt.power_on,
             Action::MaskType(m) => self.crt.mask_type = m,
             Action::TubeShape(t) => self.crt.tube_shape = t,
             Action::ToggleBeamSim => self.crt.beam_sim = !self.crt.beam_sim,
+            Action::ToggleWarmUp => self.crt.warm_up = !self.crt.warm_up,
+            Action::ToggleModeSwitch => self.crt.mode_switch = !self.crt.mode_switch,
+            Action::ToggleComposite => self.crt.composite = !self.crt.composite,
+            Action::ToggleWebcam => {
+                self.crt.webcam = !self.crt.webcam;
+                self.sync_switches();
+            }
+            Action::TextMode(m) => {
+                self.crt.text_mode = m;
+                self.sync_switches();
+            }
+            Action::ResetGeometry => {
+                self.crt.tilt = 0.0;
+                self.crt.pincushion = 0.0;
+                self.crt.trapezoid = 0.0;
+            }
             Action::ResetEffects => {
                 self.crt = CrtConfig {
                     phosphor: self.crt.phosphor,
@@ -885,11 +1039,15 @@ impl State {
                     .map(|n| format!("My look {n}"))
                     .find(|n| self.looks.iter().all(|l| &l.name != n))
                     .unwrap_or_default();
-                self.looks.push(Look {
-                    name: name.clone(),
-                    crt: self.crt.clone(),
-                });
-                self.toast(format!("Saved as \"{name}\""));
+                self.close_menu();
+                self.name_prompt = Some(NamePrompt::new(name, None));
+            }
+            Action::RenameLook => {
+                let crt = self.crt.clone();
+                if let Some(i) = self.looks.iter().position(|l| l.matches(&crt)) {
+                    self.close_menu();
+                    self.name_prompt = Some(NamePrompt::new(self.looks[i].name.clone(), Some(i)));
+                }
             }
             Action::DeleteLook => {
                 let crt = self.crt.clone();
@@ -929,6 +1087,12 @@ impl State {
                 | Action::MaskType(_)
                 | Action::TubeShape(_)
                 | Action::ToggleBeamSim
+                | Action::ToggleWarmUp
+                | Action::ToggleModeSwitch
+                | Action::ToggleComposite
+                | Action::ToggleWebcam
+                | Action::TextMode(_)
+                | Action::ResetGeometry
                 | Action::ResetEffects
                 | Action::FontLarger
                 | Action::FontSmaller
@@ -982,6 +1146,69 @@ impl State {
             s.find(&mut term, direction);
         }
         self.damage();
+    }
+
+    /// Keys while the name bar is open. It takes every key.
+    fn name_key(&mut self, ev: &KeyEvent) {
+        let m = self.mods;
+        let Some(p) = self.name_prompt.as_mut() else {
+            return;
+        };
+        match &ev.logical_key {
+            Key::Named(NamedKey::Escape) => self.name_prompt = None,
+            Key::Named(NamedKey::Enter) => self.finish_name(),
+            Key::Named(NamedKey::Backspace) => p.backspace(),
+            _ if input::is_hotkey(m) && ev.physical_key == PhysicalKey::Code(KeyCode::KeyV) => {
+                if let Some(t) = self.clipboard.as_mut().and_then(|c| c.get_text().ok())
+                    && let Some(p) = self.name_prompt.as_mut()
+                {
+                    p.paste(&t);
+                }
+            }
+            Key::Named(NamedKey::Space) if !m.control_key() && !m.alt_key() && !m.super_key() => {
+                p.push(' ')
+            }
+            Key::Character(c) if !m.control_key() && !m.alt_key() && !m.super_key() => {
+                c.chars().for_each(|ch| p.push(ch))
+            }
+            _ => {}
+        }
+        self.damage();
+    }
+
+    /// Enter in the name bar: save the new look or rename the old one.
+    fn finish_name(&mut self) {
+        let Some(p) = self.name_prompt.as_mut() else {
+            return;
+        };
+        let Some(name) = p.name() else {
+            p.error = Some("Type a name".into());
+            return;
+        };
+        let taken = self
+            .looks
+            .iter()
+            .enumerate()
+            .any(|(i, l)| l.name == name && Some(i) != p.rename);
+        if taken {
+            p.error = Some(format!("\"{name}\" is taken"));
+            return;
+        }
+        let rename = p.rename;
+        self.name_prompt = None;
+        match rename {
+            Some(i) if i < self.looks.len() => {
+                self.looks[i].name = name.clone();
+                self.toast(format!("Renamed to \"{name}\""));
+            }
+            _ => {
+                self.looks.push(Look {
+                    name: name.clone(),
+                    crt: self.crt.clone(),
+                });
+                self.toast(format!("Saved as \"{name}\""));
+            }
+        }
     }
 
     /// Keys while the find bar is open. It takes every key, so nothing
@@ -1464,6 +1691,12 @@ impl State {
                 self.crt.curvature,
                 self.overscan(),
                 self.crt.tube_shape == TubeShape::Cylindrical,
+                Geometry {
+                    tilt: self.crt.tilt,
+                    pincushion: self.crt.pincushion,
+                    trapezoid: self.crt.trapezoid,
+                    aspect: w as f32 / h.max(1) as f32,
+                },
             )
         } else {
             uv
@@ -1930,6 +2163,16 @@ impl State {
                 &mut cells,
             );
         }
+        if let Some(p) = &self.name_prompt {
+            let text = p.bar_text(self.screen.cols);
+            grid::draw_find_bar(
+                &text,
+                self.screen.rows - 1,
+                &mut self.renderer.raster,
+                &self.screen,
+                &mut cells,
+            );
+        }
         if self.show_tab_bar() {
             let bar = self.tab_bar();
             grid::draw_tab_bar(
@@ -1991,12 +2234,29 @@ impl State {
         }
         let degauss = self.degauss_at.map_or(-1.0, |t| (now - t).as_secs_f32());
 
+        // The hum follows the picture's brightness; a sudden jump ticks.
+        let level = {
+            let (w, h) = self.renderer.size();
+            cells.picture_level(w as f32, h as f32)
+        };
+        self.audio.set_load(level * 1.5);
+        if self.sound.hum
+            && (level - self.picture_level).abs() > 0.15
+            && now - self.tick_at > Duration::from_millis(300)
+        {
+            self.tick_at = now;
+            self.play(Sound::Tick);
+        }
+        self.picture_level = level;
         let c = &self.crt;
         let persist = phosphor_decay(c, dt);
         // Scanlines line up with the font's pixel rows: one per row (or per
         // 2, 4 rows) so each is at least 3 physical px tall.
         let period = if c.scanline_period > 0.0 {
             c.scanline_period * self.scale
+        } else if let Some(n) = c.text_mode.rows() {
+            // Text mode: one scanline per row of the character's pixels.
+            (self.layout.cell_h / n as f32).max(2.0)
         } else {
             let ch = self.layout.cell_h;
             [16.0, 8.0, 4.0, 2.0]
@@ -2018,6 +2278,25 @@ impl State {
             0.0
         };
         let (w, h) = self.renderer.size();
+        // Warm-up: 0 when switched on, approaching 1.
+        let warm = match self.warm_at {
+            Some(t0) if c.enabled && c.warm_up => {
+                let w = 1.0 - (-(now - t0).as_secs_f32() / WARM_TAU).exp();
+                if w > 0.995 {
+                    self.warm_at = None;
+                }
+                w
+            }
+            _ => 1.0,
+        };
+        let resync = match self.mode_switch_at {
+            Some(t0) if (now - t0).as_secs_f32() < MODE_SWITCH_SECS => (now - t0).as_secs_f32(),
+            Some(_) => {
+                self.mode_switch_at = None;
+                -1.0
+            }
+            None => -1.0,
+        };
         let ph = c.tint();
         let mut uniforms = CrtUniforms {
             a: [w as f32, h as f32, time, c.curvature],
@@ -2053,9 +2332,14 @@ impl State {
                 // Mains flicker and the brightness slider (a perceptual
                 // control, so it scales linear light by its 2.2 power).
                 (1.0 - flicker * (0.5 + 0.5 * (time * 93.0 + (time * 13.0).sin() * 2.0).sin()))
-                    * c.brightness.powf(2.2),
+                    * c.brightness.powf(2.2)
+                    * (0.55 + 0.45 * warm),
                 self.renderer.srgb_output() as u32 as f32,
             ],
+            j: [c.ghosting, c.smear, c.dust, c.room_light],
+            k: [c.tilt, c.pincushion, c.trapezoid, c.composite as u32 as f32],
+            l: [warm, resync, 0.0, (self.frames % 2) as f32],
+            m: [self.room_avg[0], self.room_avg[1], self.room_avg[2], 0.0],
             swatch: [[0.0; 4]; 4],
         };
         for (slot, r) in uniforms.swatch.iter_mut().zip(&swatches) {
@@ -2193,8 +2477,12 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => st.begin_power_off(),
             WindowEvent::Resized(size) => {
+                let changed = st.renderer.size() != (size.width.max(1), size.height.max(1));
                 st.renderer.resize(size.width, size.height);
                 st.relayout();
+                if changed {
+                    st.resize_at = Some(Instant::now());
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 st.scale = scale_factor as f32;
@@ -2241,6 +2529,14 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         st.sync_hum();
+        st.sync_switches();
+        if st
+            .resize_at
+            .is_some_and(|t| Instant::now() - t >= RESIZE_SETTLE)
+        {
+            st.resize_at = None;
+            st.mode_switch();
+        }
         st.audio.idle(Instant::now());
         st.check_saver(Instant::now());
         let save_due = st.autosave(Instant::now());

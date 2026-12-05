@@ -24,6 +24,8 @@
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>With "Room from webcam" turned on, retroTerm reflects a tiny, blurred view of your room in the CRT glass. Nothing is saved or sent anywhere.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

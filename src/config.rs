@@ -203,6 +203,15 @@ fn keep_switches(look: CrtConfig, base: &CrtConfig) -> CrtConfig {
         mask_type: base.mask_type,
         tube_shape: base.tube_shape,
         beam_sim: base.beam_sim,
+        room_light: base.room_light,
+        tilt: base.tilt,
+        pincushion: base.pincushion,
+        trapezoid: base.trapezoid,
+        composite: base.composite,
+        warm_up: base.warm_up,
+        mode_switch: base.mode_switch,
+        webcam: base.webcam,
+        text_mode: base.text_mode,
         ..look
     }
 }
@@ -456,6 +465,60 @@ impl TubeShape {
     }
 }
 
+/// How finely text is drawn. The old modes draw each glyph with a fixed
+/// number of pixel rows, scaled up blocky, so every scanline is one row of
+/// the character, as on a real text-mode display.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TextMode {
+    /// Smooth text at the window's full resolution.
+    #[default]
+    Native,
+    /// 16 rows per character (VGA, 720x400).
+    Vga,
+    /// 14 rows per character (EGA and MDA).
+    Ega,
+    /// 8 rows per character (CGA).
+    Cga,
+}
+
+impl TextMode {
+    pub const ALL: [TextMode; 4] = [
+        TextMode::Native,
+        TextMode::Vga,
+        TextMode::Ega,
+        TextMode::Cga,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TextMode::Native => "native",
+            TextMode::Vga => "vga",
+            TextMode::Ega => "ega",
+            TextMode::Cga => "cga",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextMode::Native => "Native resolution",
+            TextMode::Vga => "VGA text (16 lines)",
+            TextMode::Ega => "EGA text (14 lines)",
+            TextMode::Cga => "CGA text (8 lines)",
+        }
+    }
+
+    /// Pixel rows per character, or None for native.
+    pub fn rows(self) -> Option<u32> {
+        match self {
+            TextMode::Native => None,
+            TextMode::Vga => Some(16),
+            TextMode::Ega => Some(14),
+            TextMode::Cga => Some(8),
+        }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct CrtConfig {
@@ -495,6 +558,28 @@ pub struct CrtConfig {
     pub tube_shape: TubeShape,
     /// On 120 Hz+ displays, draw the picture as a rolling 60 Hz beam scan.
     pub beam_sim: bool,
+    /// Faint echo of the picture to the right, from a mismatched cable.
+    pub ghosting: f32,
+    /// Bright strokes trail to the right: the video amplifier's bandwidth.
+    pub smear: f32,
+    /// Dust specks and smudges on the glass.
+    pub dust: f32,
+    /// How much room light falls on the glass (0 = a dark room).
+    pub room_light: f32,
+    /// Monitor controls: rotation, pincushion and trapezoid, each -1..1.
+    pub tilt: f32,
+    pub pincushion: f32,
+    pub trapezoid: f32,
+    /// Color tube fed a composite signal: color bleed and dot crawl.
+    pub composite: bool,
+    /// After power-on, the picture brightens, sharpens and settles.
+    pub warm_up: bool,
+    /// Text size changes, fullscreen and window resizes click a relay and
+    /// make the picture re-sync, like a monitor changing video mode.
+    pub mode_switch: bool,
+    /// Take the room's light and reflection from the webcam.
+    pub webcam: bool,
+    pub text_mode: TextMode,
 }
 
 impl CrtConfig {
@@ -535,6 +620,18 @@ impl Default for CrtConfig {
             mask_type: MaskType::Grille,
             tube_shape: TubeShape::Spherical,
             beam_sim: false,
+            ghosting: 0.0,
+            smear: 0.0,
+            dust: 0.0,
+            room_light: 0.0,
+            tilt: 0.0,
+            pincushion: 0.0,
+            trapezoid: 0.0,
+            composite: false,
+            warm_up: true,
+            mode_switch: true,
+            webcam: false,
+            text_mode: TextMode::Native,
         }
     }
 }
@@ -557,14 +654,28 @@ pub enum Param {
     BurnIn,
     Hue,
     Saturation,
+    Ghosting,
+    Smear,
+    Dust,
+    RoomLight,
+    Tilt,
+    Pincushion,
+    Trapezoid,
 }
 
 impl Param {
     /// The custom phosphor color's sliders (in the Phosphor menu).
     pub const COLOR: [Param; 2] = [Param::Hue, Param::Saturation];
 
-    /// The Effects menu's sliders, which presets set (all but burn-in).
-    pub const ALL: [Param; 12] = [
+    /// Monitor controls (adjustments to the set, kept by presets).
+    pub const MONITOR: [Param; 3] = [Param::Tilt, Param::Pincushion, Param::Trapezoid];
+
+    /// The Signal menu's sliders.
+    pub const SIGNAL: [Param; 2] = [Param::Ghosting, Param::Smear];
+
+    /// The look's sliders, which presets set: the Effects menu's (all but
+    /// burn-in), the Signal menu's and dust.
+    pub const ALL: [Param; 15] = [
         Param::Curvature,
         Param::Scanlines,
         Param::Mask,
@@ -577,6 +688,9 @@ impl Param {
         Param::HumBar,
         Param::Glass,
         Param::Brightness,
+        Param::Ghosting,
+        Param::Smear,
+        Param::Dust,
     ];
 
     /// (label, min, max, step)
@@ -597,6 +711,13 @@ impl Param {
             Param::BurnIn => ("Burn-in", 0.0, 1.0, 0.05),
             Param::Hue => ("Hue", 0.0, 355.0, 5.0),
             Param::Saturation => ("Saturation", 0.0, 1.0, 0.05),
+            Param::Ghosting => ("Ghosting", 0.0, 1.0, 0.05),
+            Param::Smear => ("Smear", 0.0, 1.0, 0.05),
+            Param::Dust => ("Dust & smudges", 0.0, 1.0, 0.05),
+            Param::RoomLight => ("Room light", 0.0, 1.0, 0.05),
+            Param::Tilt => ("Tilt", -1.0, 1.0, 0.05),
+            Param::Pincushion => ("Pincushion", -1.0, 1.0, 0.05),
+            Param::Trapezoid => ("Trapezoid", -1.0, 1.0, 0.05),
         }
     }
 
@@ -617,6 +738,13 @@ impl Param {
             Param::BurnIn => c.burn_in,
             Param::Hue => c.custom_hue,
             Param::Saturation => c.custom_saturation,
+            Param::Ghosting => c.ghosting,
+            Param::Smear => c.smear,
+            Param::Dust => c.dust,
+            Param::RoomLight => c.room_light,
+            Param::Tilt => c.tilt,
+            Param::Pincushion => c.pincushion,
+            Param::Trapezoid => c.trapezoid,
         }
     }
 
@@ -637,6 +765,13 @@ impl Param {
             Param::BurnIn => &mut c.burn_in,
             Param::Hue => &mut c.custom_hue,
             Param::Saturation => &mut c.custom_saturation,
+            Param::Ghosting => &mut c.ghosting,
+            Param::Smear => &mut c.smear,
+            Param::Dust => &mut c.dust,
+            Param::RoomLight => &mut c.room_light,
+            Param::Tilt => &mut c.tilt,
+            Param::Pincushion => &mut c.pincushion,
+            Param::Trapezoid => &mut c.trapezoid,
         }
     }
 
@@ -714,6 +849,8 @@ impl Preset {
                 c.chromatic = 1.8;
                 c.bloom = 0.45;
                 c.vignette = 0.45;
+                c.smear = 0.25;
+                c.ghosting = 0.15;
             }
             Preset::Crisp => {
                 c.curvature = 0.0;
@@ -741,6 +878,9 @@ impl Preset {
                 c.noise = 0.07;
                 c.hum_bar = 0.10;
                 c.glass = 0.08;
+                c.ghosting = 0.3;
+                c.smear = 0.35;
+                c.dust = 0.4;
             }
         }
         c.phosphor = if self == Preset::Crisp {
@@ -783,7 +923,7 @@ impl Persisted {
 }
 
 /// Config keys of the CRT look's numeric settings.
-fn look_numbers(crt: &CrtConfig) -> [(&'static str, f32); 15] {
+fn look_numbers(crt: &CrtConfig) -> [(&'static str, f32); 22] {
     [
         ("curvature", crt.curvature),
         ("scanlines", crt.scanlines),
@@ -800,8 +940,18 @@ fn look_numbers(crt: &CrtConfig) -> [(&'static str, f32); 15] {
         ("custom_hue", crt.custom_hue),
         ("custom_saturation", crt.custom_saturation),
         ("burn_in", crt.burn_in),
+        ("ghosting", crt.ghosting),
+        ("smear", crt.smear),
+        ("dust", crt.dust),
+        ("room_light", crt.room_light),
+        ("tilt", crt.tilt),
+        ("pincushion", crt.pincushion),
+        ("trapezoid", crt.trapezoid),
     ]
 }
+
+/// Numbers saved in the config but not in looks: the room and the set.
+const NOT_IN_LOOKS: [&str; 5] = ["burn_in", "room_light", "tilt", "pincushion", "trapezoid"];
 
 fn num(v: f32) -> toml_edit::Value {
     toml_edit::Value::from(((v as f64) * 10_000.0).round() / 10_000.0)
@@ -953,6 +1103,21 @@ pub fn update_config_text(
         bc.map(|b| b.beam_sim),
         Value::from(crt.beam_sim),
     );
+    for (key, now, then) in [
+        ("composite", crt.composite, bc.map(|b| b.composite)),
+        ("warm_up", crt.warm_up, bc.map(|b| b.warm_up)),
+        ("mode_switch", crt.mode_switch, bc.map(|b| b.mode_switch)),
+        ("webcam", crt.webcam, bc.map(|b| b.webcam)),
+    ] {
+        put_if(t, key, now, then, Value::from(now));
+    }
+    put_if(
+        t,
+        "text_mode",
+        crt.text_mode,
+        bc.map(|b| b.text_mode),
+        Value::from(crt.text_mode.name()),
+    );
     let then = bc.map(look_numbers);
     for (i, (key, v)) in look_numbers(crt).into_iter().enumerate() {
         put_if(t, key, v, then.map(|n| n[i].1), num(v));
@@ -970,7 +1135,7 @@ pub fn update_config_text(
             t["name"] = toml_edit::value(look.name.as_str());
             t["phosphor"] = toml_edit::value(look.crt.phosphor.name());
             for (key, v) in look_numbers(&look.crt) {
-                if key != "burn_in" {
+                if !NOT_IN_LOOKS.contains(&key) {
                     t[key] = Item::Value(num(v));
                 }
             }

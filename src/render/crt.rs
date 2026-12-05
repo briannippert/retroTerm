@@ -17,6 +17,10 @@ pub struct CrtUniforms {
     pub g: [f32; 4],
     pub h: [f32; 4],
     pub i: [f32; 4],
+    pub j: [f32; 4],
+    pub k: [f32; 4],
+    pub l: [f32; 4],
+    pub m: [f32; 4],
     /// Up to four rects (texture uv x0,y0,x1,y1) shown without mono tint.
     pub swatch: [[f32; 4]; 4],
 }
@@ -62,6 +66,9 @@ struct Buffers {
     crt: wgpu::Buffer,
 }
 
+/// Size of the room image reflected in the glass.
+pub const ROOM_SIZE: (u32, u32) = (64, 36);
+
 pub struct PostChain {
     persist: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
@@ -71,6 +78,9 @@ pub struct PostChain {
     crt_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     ub: Buffers,
+    /// The room in front of the screen (sRGB RGBA, ROOM_SIZE).
+    room: wgpu::Texture,
+    room_view: wgpu::TextureView,
     targets: Targets,
     size: (u32, u32),
     /// Format of the emitted-light buffers (display, glow): packed floats
@@ -223,6 +233,7 @@ impl PostChain {
                 sampler_entry(2),
                 uniform_entry(3, S::FRAGMENT),
                 texture_entry(4, true),
+                texture_entry(5, true),
             ],
         });
         let persist = pipeline(
@@ -268,6 +279,21 @@ impl PostChain {
             wide_v: uniform_buffer(device, "wide v ub", 16),
             crt: uniform_buffer(device, "crt ub", std::mem::size_of::<CrtUniforms>() as u64),
         };
+        let room = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("room"),
+            size: wgpu::Extent3d {
+                width: ROOM_SIZE.0,
+                height: ROOM_SIZE.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let room_view = room.create_view(&Default::default());
         let targets = Self::make_targets(
             device,
             size,
@@ -277,6 +303,7 @@ impl PostChain {
             &crt_bgl,
             &sampler,
             &ub,
+            &room_view,
         );
         PostChain {
             persist,
@@ -287,6 +314,8 @@ impl PostChain {
             crt_bgl,
             sampler,
             ub,
+            room,
+            room_view,
             targets,
             size,
             light,
@@ -305,6 +334,7 @@ impl PostChain {
         crt_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         ub: &Buffers,
+        room: &wgpu::TextureView,
     ) -> Targets {
         let full = (w, h);
         let scene = target(device, "scene", full, SCENE_FORMAT);
@@ -351,6 +381,7 @@ impl PostChain {
                 samp(2),
                 buf(3, &ub.crt),
                 tex(4, &wide_b),
+                tex(5, room),
             ],
         });
         Targets {
@@ -386,6 +417,35 @@ impl PostChain {
             &self.crt_bgl,
             &self.sampler,
             &self.ub,
+            &self.room_view,
+        );
+    }
+
+    /// Replace the room image: ROOM_SIZE sRGB RGBA pixels.
+    pub fn set_room(&self, queue: &wgpu::Queue, rgba: &[u8]) {
+        let (w, h) = ROOM_SIZE;
+        if rgba.len() != (w * h * 4) as usize {
+            log::warn!("room image has the wrong size");
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.room,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
     }
 
