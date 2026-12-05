@@ -46,6 +46,22 @@ impl Room {
         }
     }
 
+    /// Move this room a step toward `next` (0..1 of the way), so the
+    /// reflection drifts instead of jumping when the camera's exposure
+    /// shifts or someone moves.
+    pub fn blend_toward(&mut self, next: &Room, k: f32) {
+        if self.rgba.len() != next.rgba.len() {
+            *self = next.clone();
+            return;
+        }
+        for (a, b) in self.rgba.iter_mut().zip(&next.rgba) {
+            *a = (*a as f32 + (*b as f32 - *a as f32) * k).round() as u8;
+        }
+        for (a, b) in self.avg.iter_mut().zip(next.avg) {
+            *a += (b - *a) * k;
+        }
+    }
+
     /// A stand-in room for when the webcam is off: a softly lit wall with a
     /// warm lamp to one side and a cooler window to the other, and a darker
     /// floor. Already mirrored, like a reflection.
@@ -85,12 +101,34 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    fn len(self, w: usize, h: usize) -> usize {
+    /// Bytes per pixel in the first (or only) plane.
+    fn bytes_per_px(self) -> usize {
         match self {
-            PixelFormat::Yuyv => w * h * 2,
-            PixelFormat::Nv12 => w * h * 3 / 2,
-            PixelFormat::Rgb | PixelFormat::Bgr => w * h * 3,
-            PixelFormat::Gray => w * h,
+            PixelFormat::Yuyv => 2,
+            PixelFormat::Nv12 | PixelFormat::Gray => 1,
+            PixelFormat::Rgb | PixelFormat::Bgr => 3,
+        }
+    }
+
+    /// Plane rows (NV12's chroma plane adds half as many again).
+    fn rows(self, h: usize) -> usize {
+        if self == PixelFormat::Nv12 {
+            h + h / 2
+        } else {
+            h
+        }
+    }
+
+    /// The row stride of a `len`-byte frame: frames from some cameras pad
+    /// every row, so it's the buffer size over the rows when that divides
+    /// evenly into at least a full row, else rows are packed.
+    pub fn stride(self, w: usize, h: usize, len: usize) -> usize {
+        let rows = self.rows(h).max(1);
+        let packed = w * self.bytes_per_px();
+        if len.is_multiple_of(rows) && len / rows >= packed {
+            len / rows
+        } else {
+            packed
         }
     }
 }
@@ -104,15 +142,16 @@ fn yuv(y: u8, u: u8, v: u8) -> [f32; 3] {
 }
 
 /// Shrink a camera frame to a mirrored `ROOM_SIZE` room image by averaging
-/// boxes of pixels. None if the buffer doesn't match the format and size.
-pub fn shrink(fmt: PixelFormat, w: usize, h: usize, data: &[u8]) -> Option<Room> {
-    if w < 2 || h < 2 || data.len() < fmt.len(w, h) {
+/// boxes of pixels. `stride` is the bytes per row. None if the buffer is too
+/// small for the format and size.
+pub fn shrink(fmt: PixelFormat, w: usize, h: usize, stride: usize, data: &[u8]) -> Option<Room> {
+    if w < 2 || h < 2 || stride < w * fmt.bytes_per_px() || data.len() < stride * fmt.rows(h) {
         return None;
     }
     let pixel = |x: usize, y: usize| -> [f32; 3] {
         match fmt {
             PixelFormat::Rgb | PixelFormat::Bgr => {
-                let i = (y * w + x) * 3;
+                let i = y * stride + x * 3;
                 let (r, b) = if fmt == PixelFormat::Rgb {
                     (data[i], data[i + 2])
                 } else {
@@ -124,14 +163,14 @@ pub fn shrink(fmt: PixelFormat, w: usize, h: usize, data: &[u8]) -> Option<Room>
                     b as f32 / 255.0,
                 ]
             }
-            PixelFormat::Gray => [data[y * w + x] as f32 / 255.0; 3],
+            PixelFormat::Gray => [data[y * stride + x] as f32 / 255.0; 3],
             PixelFormat::Yuyv => {
-                let base = (y * w + (x & !1)) * 2;
+                let base = y * stride + (x & !1) * 2;
                 yuv(data[base + (x & 1) * 2], data[base + 1], data[base + 3])
             }
             PixelFormat::Nv12 => {
-                let uv = w * h + (y / 2) * w + (x & !1);
-                yuv(data[y * w + x], data[uv], data[uv + 1])
+                let uv = stride * h + (y / 2) * stride + (x & !1);
+                yuv(data[y * stride + x], data[uv], data[uv + 1])
             }
         }
     };
@@ -161,6 +200,8 @@ pub fn shrink(fmt: PixelFormat, w: usize, h: usize, data: &[u8]) -> Option<Room>
 #[derive(Clone, Debug, PartialEq)]
 pub enum CamStatus {
     Starting,
+    /// Waiting for the user to answer the system's camera-access prompt.
+    AwaitingPermission,
     Running,
     Failed(String),
 }
@@ -256,8 +297,30 @@ impl Drop for Webcam {
     }
 }
 
-/// How often a frame is kept. The room changes slowly.
-const FRAME_INTERVAL: Duration = Duration::from_millis(400);
+/// A camera mode: width, height, frames per second.
+pub type Mode = (u32, u32, u32);
+
+/// The camera mode to capture in: the smallest at least 320 px wide (or
+/// the largest there is, if all are smaller), at its highest frame rate.
+/// A 64x36 image needs no more, and small frames cost little to read. The
+/// highest rate because nokhwa's macOS backend lists each frame-rate range
+/// as its minimum and maximum but can only set the maximum.
+pub fn pick_mode(modes: &[Mode]) -> Option<Mode> {
+    let big_enough = modes
+        .iter()
+        .filter(|m| m.0 >= 320)
+        .min_by_key(|m| (m.0, m.1));
+    let size = big_enough.or_else(|| modes.iter().max_by_key(|m| (m.0, m.1)))?;
+    modes
+        .iter()
+        .filter(|m| (m.0, m.1) == (size.0, size.1))
+        .max_by_key(|m| m.2)
+        .copied()
+}
+
+/// How often a frame is used. The room changes slowly, and the picture
+/// blends each one in gradually anyway.
+const FRAME_INTERVAL: Duration = Duration::from_millis(200);
 
 fn capture(s: &Shared) -> anyhow::Result<()> {
     use nokhwa::Camera;
@@ -268,13 +331,21 @@ fn capture(s: &Shared) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
         // Ask for camera access (macOS shows its prompt the first time).
+        if !nokhwa::nokhwa_check()
+            && let Ok(mut st) = s.status.lock()
+        {
+            *st = CamStatus::AwaitingPermission;
+        }
+        log::info!("webcam: requesting camera access");
         let (tx, rx) = std::sync::mpsc::channel();
         nokhwa::nokhwa_initialize(move |ok| {
             let _ = tx.send(ok);
         });
         match rx.recv_timeout(Duration::from_secs(120)) {
-            Ok(true) => {}
-            Ok(false) => anyhow::bail!("camera access was denied"),
+            Ok(true) => log::info!("webcam: camera access granted"),
+            Ok(false) => anyhow::bail!(
+                "camera access was denied (System Settings → Privacy & Security → Camera)"
+            ),
             Err(_) => anyhow::bail!("no answer to the camera access request"),
         }
     }
@@ -286,15 +357,58 @@ fn capture(s: &Shared) -> anyhow::Result<()> {
         FrameFormat::RAWBGR,
         FrameFormat::GRAY,
     ];
-    let want = CameraFormat::new_from(320, 240, FrameFormat::YUYV, 15);
-    let req = RequestedFormat::with_formats(RequestedFormatType::Closest(want), &FORMATS);
+    // Open at the highest frame rate (a mode every backend can set), then
+    // choose a small mode ourselves: nokhwa's "closest" request fails unless
+    // the camera has the exact size asked for.
+    let req =
+        RequestedFormat::with_formats(RequestedFormatType::AbsoluteHighestFrameRate, &FORMATS);
     let mut cam = Camera::new(CameraIndex::Index(0), req)?;
+    let current = cam.camera_format().format();
+    let mut modes: Vec<Mode> = cam
+        .compatible_camera_formats()
+        .map(|all| {
+            all.iter()
+                .filter(|f| f.format() == current)
+                .map(|f| (f.width(), f.height(), f.frame_rate()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if modes.is_empty() {
+        // nokhwa's macOS backend lists the modes of every format *except*
+        // the one asked about, so ask about one it never reports (BGR).
+        if let Ok(map) = cam.compatible_list_by_resolution(FrameFormat::RAWBGR) {
+            modes = map
+                .iter()
+                .flat_map(|(r, fps)| fps.iter().map(|&f| (r.width(), r.height(), f)))
+                .collect();
+        }
+    }
+    let pick = pick_mode(&modes);
+    log::info!("webcam: {} modes, picked {pick:?}", modes.len());
+    if let Some((w, h, fps)) = pick {
+        let fmt = CameraFormat::new_from(w, h, current, fps);
+        if fmt != cam.camera_format()
+            && let Err(e) = cam.set_camera_requset(RequestedFormat::with_formats(
+                RequestedFormatType::Exact(fmt),
+                &FORMATS,
+            ))
+        {
+            log::info!("webcam: keeping {}: {e}", cam.camera_format());
+        }
+    }
+    log::info!("webcam: {}", cam.camera_format());
     cam.open_stream()?;
+    let mut logged = false;
+    let mut frames = 0u32;
     if let Ok(mut st) = s.status.lock() {
         *st = CamStatus::Running;
     }
     let mut result = Ok(());
+    let mut last = std::time::Instant::now() - FRAME_INTERVAL;
     while !s.stop.load(Ordering::Relaxed) {
+        // Take every frame as it comes: nokhwa's macOS backend queues them
+        // all, oldest first, so reading slowly would fall ever further
+        // behind (and hold every frame in memory). Only some are used.
         let frame = match cam.frame() {
             Ok(f) => f,
             Err(e) => {
@@ -302,6 +416,10 @@ fn capture(s: &Shared) -> anyhow::Result<()> {
                 break;
             }
         };
+        if last.elapsed() < FRAME_INTERVAL {
+            continue;
+        }
+        last = std::time::Instant::now();
         let fmt = match frame.source_frame_format() {
             FrameFormat::YUYV => PixelFormat::Yuyv,
             FrameFormat::NV12 => PixelFormat::Nv12,
@@ -315,12 +433,37 @@ fn capture(s: &Shared) -> anyhow::Result<()> {
         };
         let res = frame.resolution();
         let (w, h) = (res.width() as usize, res.height() as usize);
-        if let Some(room) = shrink(fmt, w, h, frame.buffer())
-            && let Ok(mut latest) = s.latest.lock()
-        {
-            *latest = Some(room);
+        let data = frame.buffer();
+        let stride = fmt.stride(w, h, data.len());
+        let room = shrink(fmt, w, h, stride, data);
+        if !logged {
+            logged = true;
+            log::info!(
+                "webcam: first frame {fmt:?} {w}x{h}, {} bytes, stride {stride}, room {:?}",
+                data.len(),
+                room.as_ref().map(|r| r.avg)
+            );
         }
-        std::thread::sleep(FRAME_INTERVAL);
+        frames += 1;
+        if frames.is_multiple_of(25)
+            && let Some(r) = &room
+        {
+            log::debug!("webcam: room average {:?}", r.avg);
+        }
+        match room {
+            Some(room) => {
+                if let Ok(mut latest) = s.latest.lock() {
+                    *latest = Some(room);
+                }
+            }
+            None => {
+                result = Err(anyhow::anyhow!(
+                    "unexpected frame: {} bytes for {w}x{h} {fmt:?}",
+                    data.len()
+                ));
+                break;
+            }
+        }
     }
     let _ = cam.stop_stream();
     result
@@ -355,7 +498,7 @@ mod tests {
                 rgb[(y * w + x) * 3] = 255;
             }
         }
-        let r = shrink(PixelFormat::Rgb, w, h, &rgb).unwrap();
+        let r = shrink(PixelFormat::Rgb, w, h, w * 3, &rgb).unwrap();
         assert_eq!(r.rgba.len(), size() * 4);
         fn px(r: &Room, x: u32) -> &[u8] {
             &r.rgba[(x * 4) as usize..(x * 4 + 3) as usize]
@@ -366,7 +509,7 @@ mod tests {
         assert!((r.avg[0] - 0.5).abs() < 0.01 && r.avg[1] < 0.01);
 
         let bgr: Vec<u8> = rgb.chunks(3).flat_map(|p| [p[2], p[1], p[0]]).collect();
-        assert_eq!(shrink(PixelFormat::Bgr, w, h, &bgr).unwrap(), r);
+        assert_eq!(shrink(PixelFormat::Bgr, w, h, w * 3, &bgr).unwrap(), r);
 
         // Mid-gray in each YUV layout and in plain gray.
         let yuyv: Vec<u8> = (0..w * h / 2).flat_map(|_| [126, 128, 126, 128]).collect();
@@ -379,7 +522,7 @@ mod tests {
             (PixelFormat::Nv12, &nv12),
             (PixelFormat::Gray, &gray),
         ] {
-            let g = shrink(fmt, w, h, data).unwrap();
+            let g = shrink(fmt, w, h, fmt.stride(w, h, data.len()), data).unwrap();
             let p = px(&g, 10);
             assert!(
                 p.iter().all(|&c| (c as i32 - 128).abs() <= 2),
@@ -401,8 +544,59 @@ mod tests {
     }
 
     #[test]
+    fn blending_moves_part_way() {
+        let mut a = Room::stand_in();
+        let mut b = a.clone();
+        b.rgba.iter_mut().for_each(|p| *p = 200);
+        b.avg = [0.5; 3];
+        let start = a.rgba[0];
+        a.blend_toward(&b, 0.5);
+        assert_eq!(a.rgba[0], ((start as f32 + 200.0) / 2.0).round() as u8);
+        assert!(a.avg[0] > Room::stand_in().avg[0] && a.avg[0] < 0.5);
+    }
+
+    #[test]
     fn shrink_rejects_short_buffers() {
-        assert!(shrink(PixelFormat::Yuyv, 64, 36, &[0; 100]).is_none());
-        assert!(shrink(PixelFormat::Rgb, 1, 1, &[0; 3]).is_none());
+        assert!(shrink(PixelFormat::Yuyv, 64, 36, 128, &[0; 100]).is_none());
+        assert!(shrink(PixelFormat::Rgb, 1, 1, 3, &[0; 3]).is_none());
+    }
+
+    #[test]
+    fn padded_rows_are_read_by_stride() {
+        // 4 px wide YUYV rows padded from 8 to 16 bytes; padding is bright
+        // junk that must not leak into the picture.
+        let (w, h) = (64, 36);
+        let stride = w * 2 + 64;
+        let mut data = vec![255u8; stride * h];
+        for y in 0..h {
+            for x in 0..w / 2 {
+                data[y * stride + x * 4..y * stride + x * 4 + 4]
+                    .copy_from_slice(&[16, 128, 16, 128]);
+            }
+        }
+        assert_eq!(PixelFormat::Yuyv.stride(w, h, data.len()), stride);
+        let r = shrink(PixelFormat::Yuyv, w, h, stride, &data).unwrap();
+        assert!(r.avg.iter().all(|&c| c < 0.01), "{:?}", r.avg);
+        // An unpadded buffer has the packed stride.
+        assert_eq!(PixelFormat::Nv12.stride(w, h, w * h * 3 / 2), w);
+    }
+
+    #[test]
+    fn picks_a_small_mode_at_its_top_frame_rate() {
+        let modes = [
+            (1920, 1080, 30),
+            (640, 480, 30),
+            (640, 480, 15),
+            (352, 288, 30),
+            (320, 180, 30),
+            (160, 120, 30),
+        ];
+        assert_eq!(pick_mode(&modes), Some((320, 180, 30)));
+        assert_eq!(pick_mode(&modes[..3]), Some((640, 480, 30)));
+        assert_eq!(
+            pick_mode(&[(160, 120, 30), (176, 144, 25)]),
+            Some((176, 144, 25))
+        );
+        assert_eq!(pick_mode(&[]), None);
     }
 }

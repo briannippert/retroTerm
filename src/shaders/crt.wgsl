@@ -441,8 +441,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col += body * u.m.rgb * rl * 0.07;
         let n = tm * 2.0 - 1.0;
         let ruv = 0.5 + (in.uv - 0.5) * 0.7 + n * (0.08 + u.g.y * 0.6);
-        let room = textureSampleLevel(room_tex, samp, ruv, 0.0).rgb;
-        col += room * rl * (0.02 + 0.07 * dot(n, n));
+        // Spread over a few taps so it's never sharp, then squared: on dark
+        // glass only the bright things in a room (lamps, windows) show
+        // clearly, while walls and faces fade to a faint haze.
+        let o = vec2<f32>(1.5 / 64.0, 1.5 / 36.0);
+        let room = 0.25 * (textureSampleLevel(room_tex, samp, ruv + o, 0.0).rgb
+            + textureSampleLevel(room_tex, samp, ruv - o, 0.0).rgb
+            + textureSampleLevel(room_tex, samp, ruv + vec2<f32>(o.x, -o.y), 0.0).rgb
+            + textureSampleLevel(room_tex, samp, ruv + vec2<f32>(-o.x, o.y), 0.0).rgb);
+        col += room * room * rl * (0.03 + 0.09 * dot(n, n));
     }
 
     // Surface details (flash, grain, glass glare, dust, bezel) are added on

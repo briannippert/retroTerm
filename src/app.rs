@@ -240,6 +240,12 @@ struct State {
     /// A window resize in progress; the mode switch comes when it settles.
     resize_at: Option<Instant>,
     webcam: Option<Webcam>,
+    /// The "waiting for camera permission" message was shown.
+    cam_prompt_shown: bool,
+    /// Webcam frames used so far (the first is shown straight away).
+    cam_frames: u32,
+    /// The room image on the glass now.
+    room: Room,
     /// The room's average color (linear), for light on the glass.
     room_avg: [f32; 3],
     /// Picture level last frame, and the last static tick.
@@ -384,6 +390,9 @@ impl App {
             mode_switch_at: None,
             resize_at: None,
             webcam: None,
+            cam_prompt_shown: false,
+            cam_frames: 0,
+            room: Room::stand_in(),
             room_avg: [0.0; 3],
             picture_level: 0.0,
             tick_at: now,
@@ -635,6 +644,7 @@ impl State {
     fn set_room(&mut self, room: Room) {
         self.renderer.set_room(&room.rgba);
         self.room_avg = room.avg;
+        self.room = room;
     }
 
     /// Keep the glyph rasterizer and the webcam in step with the settings,
@@ -654,6 +664,8 @@ impl State {
             }
             (None, true) => {
                 self.webcam = Some(Webcam::start());
+                self.cam_frames = 0;
+                self.cam_prompt_shown = false;
                 if self.crt.room_light <= 0.0 {
                     self.crt.room_light = 0.4;
                 }
@@ -667,13 +679,21 @@ impl State {
             _ => {}
         }
         if let Some(cam) = &self.webcam {
-            if let CamStatus::Failed(e) = cam.status() {
+            let status = cam.status();
+            if status == CamStatus::AwaitingPermission && !self.cam_prompt_shown {
+                self.cam_prompt_shown = true;
+                self.toast("Waiting for camera permission: answer the macOS prompt".into());
+            } else if let CamStatus::Failed(e) = status {
                 self.webcam = None;
                 self.crt.webcam = false;
                 self.set_room(Room::stand_in());
                 self.toast(format!("Webcam unavailable: {e}"));
             } else if let Some(room) = cam.take() {
-                self.set_room(room);
+                // Blend toward the new view over a second or so.
+                let mut shown = self.room.clone();
+                shown.blend_toward(&room, if self.cam_frames == 0 { 1.0 } else { 0.25 });
+                self.cam_frames += 1;
+                self.set_room(shown);
                 self.damage();
             }
         }
