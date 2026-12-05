@@ -166,11 +166,70 @@ pub fn synth(sound: Sound, rate: f32) -> Vec<f32> {
     out
 }
 
+/// The idle sound of a running CRT: the flyback transformer's whine at the
+/// NTSC line rate (15.734 kHz), a subharmonic from the yoke at half that,
+/// and a little mains buzz. One second long, every partial a whole number
+/// of hertz, so it loops seamlessly. Partials the sample rate can't carry
+/// are left out rather than aliased.
+pub fn synth_hum(rate: f32) -> Vec<f32> {
+    let n = rate.round() as usize;
+    let partials: [(f32, f32); 5] = [
+        (15_734.0, 0.030),
+        (7_867.0, 0.016),
+        (60.0, 0.010),
+        (120.0, 0.008),
+        (180.0, 0.004),
+    ];
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            // A slow shimmer, as the whine beats against the room.
+            let shimmer = 1.0 + 0.15 * (TAU * 3.0 * t).sin();
+            partials
+                .iter()
+                .filter(|(f, _)| *f < rate * 0.45)
+                .map(|&(f, a)| {
+                    let a = if f > 1000.0 { a * shimmer } else { a };
+                    // Phase from the whole-cycle count keeps f32 precise.
+                    (TAU * (f * t).fract()).sin() * a
+                })
+                .sum()
+        })
+        .collect()
+}
+
 /// A sound being played.
 struct Voice {
     samples: Arc<[f32]>,
     pos: usize,
     gain: f32,
+    /// The gain moves toward this by `step` per sample, so looped sounds
+    /// fade in and out instead of clicking.
+    target: f32,
+    step: f32,
+    /// Plays until faded out to silence.
+    looped: bool,
+}
+
+impl Voice {
+    fn once(samples: Arc<[f32]>, gain: f32) -> Self {
+        Voice {
+            samples,
+            pos: 0,
+            gain,
+            target: gain,
+            step: 0.0,
+            looped: false,
+        }
+    }
+
+    fn done(&self) -> bool {
+        if self.looped {
+            self.target == 0.0 && self.gain == 0.0
+        } else {
+            self.pos >= self.samples.len()
+        }
+    }
 }
 
 /// Mix `voices` into an interleaved buffer with `channels` channels,
@@ -179,7 +238,15 @@ fn mix<T: SizedSample + FromSample<f32>>(out: &mut [T], channels: usize, voices:
     for frame in out.chunks_mut(channels) {
         let mut acc = 0.0f32;
         for v in voices.iter_mut() {
+            if v.looped && v.pos >= v.samples.len() {
+                v.pos = 0;
+            }
             if let Some(s) = v.samples.get(v.pos) {
+                v.gain = if v.gain < v.target {
+                    (v.gain + v.step).min(v.target)
+                } else {
+                    (v.gain - v.step).max(v.target)
+                };
                 acc += s * v.gain;
                 v.pos += 1;
             }
@@ -188,7 +255,7 @@ fn mix<T: SizedSample + FromSample<f32>>(out: &mut [T], channels: usize, voices:
         let value = T::from_sample(acc.tanh());
         frame.iter_mut().for_each(|s| *s = value);
     }
-    voices.retain(|v| v.pos < v.samples.len());
+    voices.retain(|v| !v.done());
 }
 
 struct Output {
@@ -253,7 +320,12 @@ pub struct Audio {
     cache: HashMap<Sound, Arc<[f32]>>,
     /// When the last sound finishes; the stream pauses after that.
     busy_until: Instant,
+    /// The CRT hum's volume while it's on.
+    hum: Option<f32>,
 }
+
+/// How long the hum takes to fade in or out.
+const HUM_FADE: Duration = Duration::from_millis(600);
 
 impl Audio {
     pub fn new() -> Self {
@@ -262,10 +334,12 @@ impl Audio {
             failed: false,
             cache: HashMap::new(),
             busy_until: Instant::now(),
+            hum: None,
         }
     }
 
-    pub fn play(&mut self, sound: Sound, volume: f32) {
+    /// The output stream, opened on first use.
+    fn output(&mut self) -> Option<&mut Output> {
         if self.out.is_none() && !self.failed {
             match Output::open() {
                 Ok(o) => self.out = Some(o),
@@ -275,28 +349,10 @@ impl Audio {
                 }
             }
         }
-        let Some(out) = self.out.as_mut() else {
-            return;
-        };
-        let samples = self
-            .cache
-            .entry(sound)
-            .or_insert_with(|| synth(sound, out.rate).into())
-            .clone();
-        let secs = samples.len() as f32 / out.rate;
-        if let Ok(mut v) = out.voices.lock() {
-            // Cap the pile-up when keys repeat fast.
-            if v.len() >= 16 {
-                v.remove(0);
-            }
-            v.push(Voice {
-                samples,
-                pos: 0,
-                gain: volume.clamp(0.0, 1.0),
-            });
-        }
-        let end = Instant::now() + Duration::from_secs_f32(secs) + Duration::from_millis(250);
-        self.busy_until = self.busy_until.max(end);
+        self.out.as_mut()
+    }
+
+    fn start(out: &mut Output) {
         if !out.playing {
             match out.stream.play() {
                 Ok(()) => out.playing = true,
@@ -305,10 +361,75 @@ impl Audio {
         }
     }
 
+    pub fn play(&mut self, sound: Sound, volume: f32) {
+        let Some(out) = self.output() else {
+            return;
+        };
+        let rate = out.rate;
+        let samples = self
+            .cache
+            .entry(sound)
+            .or_insert_with(|| synth(sound, rate).into())
+            .clone();
+        let secs = samples.len() as f32 / rate;
+        let out = self.out.as_mut().expect("opened above");
+        if let Ok(mut v) = out.voices.lock() {
+            // Cap the pile-up when keys repeat fast (never dropping the hum).
+            if v.len() >= 16
+                && let Some(i) = v.iter().position(|v| !v.looped)
+            {
+                v.remove(i);
+            }
+            v.push(Voice::once(samples, volume.clamp(0.0, 1.0)));
+        }
+        Self::start(out);
+        let end = Instant::now() + Duration::from_secs_f32(secs) + Duration::from_millis(250);
+        self.busy_until = self.busy_until.max(end);
+    }
+
+    /// Turn the CRT hum on at `volume`, or fade it out with `None`.
+    /// Cheap to call often: it does nothing unless the setting changed.
+    pub fn set_hum(&mut self, volume: Option<f32>) {
+        let volume = volume.map(|v| v.clamp(0.0, 1.0));
+        if volume == self.hum {
+            return;
+        }
+        if volume.is_some() && self.output().is_none() {
+            return;
+        }
+        self.hum = volume;
+        let Some(out) = self.out.as_mut() else {
+            return;
+        };
+        let rate = out.rate;
+        let target = volume.unwrap_or(0.0);
+        if let Ok(mut v) = out.voices.lock() {
+            match v.iter_mut().find(|v| v.looped) {
+                Some(hum) => hum.target = target,
+                None if target > 0.0 => v.push(Voice {
+                    samples: synth_hum(rate).into(),
+                    pos: 0,
+                    gain: 0.0,
+                    target,
+                    step: 1.0 / (HUM_FADE.as_secs_f32() * rate),
+                    looped: true,
+                }),
+                None => {}
+            }
+        }
+        if volume.is_some() {
+            Self::start(out);
+        } else {
+            let end = Instant::now() + HUM_FADE + Duration::from_millis(250);
+            self.busy_until = self.busy_until.max(end);
+        }
+    }
+
     /// Pause the stream once everything has finished playing.
     pub fn idle(&mut self, now: Instant) {
         if let Some(out) = self.out.as_mut()
             && out.playing
+            && self.hum.is_none()
             && now >= self.busy_until
         {
             let _ = out.stream.pause();
@@ -363,16 +484,8 @@ mod tests {
     #[test]
     fn mixer_sums_soft_clips_and_drops_finished_voices() {
         let mut voices = vec![
-            Voice {
-                samples: vec![0.5, 0.5].into(),
-                pos: 0,
-                gain: 1.0,
-            },
-            Voice {
-                samples: vec![0.5, 0.5, 0.5, 0.5].into(),
-                pos: 0,
-                gain: 1.0,
-            },
+            Voice::once(vec![0.5, 0.5].into(), 1.0),
+            Voice::once(vec![0.5, 0.5, 0.5, 0.5].into(), 1.0),
         ];
         let mut buf = [0.0f32; 6]; // 3 stereo frames
         mix(&mut buf, 2, &mut voices);
@@ -384,5 +497,45 @@ mod tests {
         mix(&mut buf, 1, &mut voices);
         assert!(buf[0] > 0 && buf[1] == 0);
         assert!(voices.is_empty());
+    }
+
+    #[test]
+    fn hum_loops_seamlessly_and_stays_faint() {
+        for rate in [44_100.0, 48_000.0] {
+            let v = synth_hum(rate);
+            assert_eq!(v.len(), rate as usize, "one second");
+            let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.02 && peak < 0.1, "peak {peak}");
+            // The wrap from the end back to the start is no bigger a jump
+            // than the waveform makes anywhere inside the loop.
+            let max_step = v.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+            let wrap = (v[0] - v[v.len() - 1]).abs();
+            assert!(wrap <= max_step * 1.01, "wrap {wrap} vs {max_step}");
+        }
+        // Too low a rate for the whine: it's dropped, not aliased.
+        let peak = |v: Vec<f32>| v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let (low, full) = (peak(synth_hum(22_050.0)), peak(synth_hum(48_000.0)));
+        assert!(low < full - 0.02, "{low} vs {full}");
+    }
+
+    #[test]
+    fn looped_voice_fades_in_wraps_and_fades_out() {
+        let mut voices = vec![Voice {
+            samples: vec![1.0, 1.0, 1.0].into(),
+            pos: 0,
+            gain: 0.0,
+            target: 0.5,
+            step: 0.25,
+            looped: true,
+        }];
+        let mut buf = [0.0f32; 8];
+        mix(&mut buf, 1, &mut voices);
+        assert!((buf[0] - 0.25f32.tanh()).abs() < 1e-6, "fading in");
+        assert!((buf[7] - 0.5f32.tanh()).abs() < 1e-6, "full, past the wrap");
+        assert_eq!(voices.len(), 1);
+        voices[0].target = 0.0;
+        mix(&mut buf, 1, &mut voices);
+        assert!(buf[1] == 0.0, "faded out");
+        assert!(voices.is_empty(), "and dropped");
     }
 }

@@ -20,6 +20,7 @@ rows = 30
 enabled = true       # power on/off, bell and degauss sounds (synthesized, no files)
 volume = 0.5         # 0..1; the Sound menu offers 0.25 / 0.5 / 1.0
 key_clicks = false   # a mechanical click for every key typed
+hum = false          # the steady high-pitched whine of a running CRT
 
 [screensaver]
 kind = "starfield"   # off | starfield | rain | bounce | blank

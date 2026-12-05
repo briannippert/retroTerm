@@ -34,7 +34,10 @@ OPTIONS:
         --no-effects       Start with CRT effects disabled
     -e, --command PROG...  Run PROG (and remaining args) instead of the shell
     -h, --help             Show this help
+";
 
+#[cfg(not(target_os = "macos"))]
+const HOTKEYS: &str = "
 HOTKEYS:
     Ctrl+Shift+C / V       Copy / paste       Ctrl+Shift+P   Cycle phosphor
     Ctrl+Shift+E           Toggle effects     Ctrl+Shift+= / - / 0   Font size
@@ -43,6 +46,18 @@ HOTKEYS:
     Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
     Ctrl+Shift+F           Find in scrollback Ctrl+click     Open link
     Ctrl+Shift+D           Degauss
+";
+
+#[cfg(target_os = "macos")]
+const HOTKEYS: &str = "
+HOTKEYS:
+    Cmd+C / V              Copy / paste       Cmd+P          Cycle phosphor
+    Cmd+E                  Toggle effects     Cmd+= / - / 0  Font size
+    Cmd+T / W              New / close tab    Cmd+Shift+[ / ], Ctrl+Tab  Switch tab
+    Cmd+1..9               Go to tab N
+    Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
+    Cmd+F                  Find in scrollback Cmd+click      Open link
+    Cmd+D                  Degauss
 ";
 
 fn main() -> Result<()> {
@@ -56,7 +71,7 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                print!("{USAGE}");
+                print!("{USAGE}{HOTKEYS}");
                 return Ok(());
             }
             "-c" | "--config" => {
@@ -74,7 +89,7 @@ fn main() -> Result<()> {
                 let prog = args.next().context("-e needs a program")?;
                 command = Some((prog, args.by_ref().collect()));
             }
-            other => bail!("unknown argument '{other}'\n\n{USAGE}"),
+            other => bail!("unknown argument '{other}'\n\n{USAGE}{HOTKEYS}"),
         }
     }
 

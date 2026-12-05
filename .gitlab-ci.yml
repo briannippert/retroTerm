@@ -1,15 +1,20 @@
 # retroTerm CI: build all three platforms on every push/MR, and publish a
-# GitLab Release with the packages when a vX.Y.Z tag is pushed.
+# GitLab Release with the packages for every build of the default branch
+# (tagged vMAJOR.MINOR.<pipeline>) and for every vX.Y.Z tag pushed by hand.
 #
 #   linux     test, .deb + .tar.gz                docker runner (untagged)
 #   windows   cross-compiled with mingw-w64, .zip  docker runner (untagged)
 #   macos     test, universal .app in a .dmg      Mac shell runner (tag: macos)
-#   release   upload packages, create the Release (tags only)
+#   release   upload packages, create the Release (default branch and tags)
 #   pages     project website from docs/ (default branch only)
 #
 # Versions: packaging/ci-version.sh stamps MAJOR.MINOR.<pipeline number> into
 # Cargo.toml before each build (or X.Y.Z from a vX.Y.Z tag), so every
 # pipeline produces a higher version. Bump MAJOR.MINOR in Cargo.toml by hand.
+#
+# Each release's packages also get a fixed name (retroterm-linux-x86_64.deb,
+# retroterm-macos-universal.dmg, ...) so the website can link to
+# /-/releases/permalink/latest/downloads/<name> and always get the newest.
 
 stages:
   - build
@@ -24,6 +29,10 @@ workflow:
     - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
       when: never
     - if: $CI_COMMIT_BRANCH
+    # Tags the release job made for a default-branch build: that pipeline
+    # already built and released them.
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG_MESSAGE =~ /\(CI build\)/
+      when: never
     - if: $CI_COMMIT_TAG
 
 variables:
@@ -122,27 +131,48 @@ release:
   stage: release
   image: alpine:3
   needs: [linux, windows, macos]
+  # Never cancel halfway through: that would leave a release without assets.
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
-    - apk add --no-cache curl >/dev/null
-    - base="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/retroterm/$CI_COMMIT_TAG"
-    - links=""
+    - apk add --no-cache curl jq >/dev/null
+    - packaging/ci-version.sh
+    - version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+    - tag="${CI_COMMIT_TAG:-v$version}"
+    - base="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/retroterm/$tag"
+    - links="[]"
     - |
       for f in dist/*; do
         n="$(basename "$f")"
+        case "$n" in
+          *.deb) stable=retroterm-linux-x86_64.deb ;;
+          *linux*.tar.gz) stable=retroterm-linux-x86_64.tar.gz ;;
+          *windows*.zip) stable=retroterm-windows-x86_64.zip ;;
+          *.dmg) stable=retroterm-macos-universal.dmg ;;
+          *) echo "unexpected package $n"; exit 1 ;;
+        esac
         echo "uploading $n"
         curl --fail -sS -H "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$f" "$base/$n" >/dev/null
-        links="$links{\"name\":\"$n\",\"url\":\"$base/$n\",\"link_type\":\"package\"},"
+        links="$(echo "$links" | jq -c --arg n "$n" --arg u "$base/$n" --arg p "/$stable" \
+          '. + [{name: $n, url: $u, direct_asset_path: $p, link_type: "package"}]')"
       done
+    - test "$(echo "$links" | jq length)" -eq 4
+    # A default-branch build makes its tag here, at the commit it built. The
+    # "(CI build)" tag message keeps that tag from starting another pipeline.
     - |
-      cat > release.json <<JSON
-      {"name":"retroTerm $CI_COMMIT_TAG","tag_name":"$CI_COMMIT_TAG",
-       "description":"retroTerm $CI_COMMIT_TAG for Linux (.deb, .tar.gz), macOS (universal .dmg) and Windows (.zip).",
-       "assets":{"links":[${links%,}]}}
-      JSON
+      jq -n --arg tag "$tag" --arg ref "$CI_COMMIT_SHA" --arg title "$CI_COMMIT_TITLE" \
+        --arg url "$CI_PROJECT_URL/-/commit/$CI_COMMIT_SHA" --argjson links "$links" '{
+          name: "retroTerm \($tag)",
+          tag_name: $tag,
+          ref: $ref,
+          tag_message: "retroTerm \($tag) (CI build)",
+          description: "retroTerm \($tag) for Linux (.deb, .tar.gz), macOS (universal .dmg) and Windows (.zip).\n\nBuilt from [\($ref[0:8])](\($url)): \($title)",
+          assets: {links: $links}
+        }' > release.json
     - |
-      curl --fail -sS -H "JOB-TOKEN: $CI_JOB_TOKEN" -H "Content-Type: application/json" \
+      curl --fail-with-body -sS -H "JOB-TOKEN: $CI_JOB_TOKEN" -H "Content-Type: application/json" \
         --data @release.json "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
 
 # GitLab Pages: the project website, built from docs/ on the default branch.

@@ -24,7 +24,7 @@ use crate::config::{
     self, Config, CrtConfig, Look, MaskType, Param, Persisted, Phosphor, SaverKind,
     ScreensaverConfig, ShellConfig, SoundConfig, TubeShape,
 };
-use crate::input::{Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
+use crate::input::{self, Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
 use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
 use crate::render::atlas::FontRaster;
 use crate::render::crt::{CrtUniforms, PersistUniforms};
@@ -123,7 +123,7 @@ impl Tab {
     }
 }
 
-/// Ctrl+Shift+1..9: the tab index for a digit key.
+/// Ctrl+Shift+1..9 (Cmd+1..9 on macOS): the tab index for a digit key.
 fn tab_digit(code: KeyCode) -> Option<usize> {
     const DIGITS: [KeyCode; 9] = [
         KeyCode::Digit1,
@@ -654,14 +654,12 @@ impl State {
                 Key::Named(NamedKey::ArrowRight) => Some(menu::Key::Right),
                 Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => Some(menu::Key::Enter),
                 Key::Named(NamedKey::ContextMenu) => Some(menu::Key::Escape),
-                Key::Character(c) if !m.control_key() && !m.alt_key() => {
+                Key::Character(c) if !m.control_key() && !m.alt_key() && !m.super_key() => {
                     c.chars().next().map(menu::Key::Char)
                 }
                 _ => None,
             };
-            let toggle = m.control_key()
-                && m.shift_key()
-                && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM);
+            let toggle = input::is_hotkey(m) && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM);
             if toggle {
                 self.close_menu();
             } else if let Some(key) = key {
@@ -684,16 +682,13 @@ impl State {
         }
 
         if matches!(ev.logical_key, Key::Named(NamedKey::ContextMenu))
-            || (m.control_key()
-                && m.shift_key()
-                && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM))
+            || (input::is_hotkey(m) && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM))
         {
             self.open_menu_at_cursor();
             return;
         }
 
-        if m.control_key()
-            && m.shift_key()
+        if input::is_hotkey(m)
             && let PhysicalKey::Code(code) = ev.physical_key
         {
             let action = match code {
@@ -708,12 +703,21 @@ impl State {
                 KeyCode::KeyW => Some(Action::CloseTab),
                 KeyCode::KeyF => Some(Action::Find),
                 KeyCode::KeyD => Some(Action::Degauss),
+                // Cmd+Shift+[ / ]: the usual macOS previous / next tab.
+                KeyCode::BracketLeft if input::MAC => Some(Action::PrevTab),
+                KeyCode::BracketRight if input::MAC => Some(Action::NextTab),
                 _ => tab_digit(code).map(Action::SelectTab),
             };
             if let Some(action) = action {
                 self.perform(action);
                 return;
             }
+        }
+
+        // On macOS, Cmd+<key> is never typed into the terminal, matching
+        // Terminal.app and iTerm2.
+        if input::MAC && m.super_key() {
+            return;
         }
 
         // Tab switching. With one tab these keys go to the application.
@@ -861,6 +865,7 @@ impl State {
                     self.play(Sound::KeyClick(0));
                 }
             }
+            Action::ToggleHum => self.sound.hum = !self.sound.hum,
             Action::SetVolume(v) => {
                 self.sound.volume = v;
                 self.play(Sound::Bell);
@@ -930,6 +935,7 @@ impl State {
                 | Action::FontReset
                 | Action::ToggleSound
                 | Action::ToggleKeyClicks
+                | Action::ToggleHum
                 | Action::SetVolume(_)
                 | Action::TestSound
                 | Action::Degauss
@@ -982,14 +988,14 @@ impl State {
     /// typed into it reaches the shell.
     fn search_key(&mut self, ev: &KeyEvent) {
         let m = self.mods;
-        let ctrl_shift = m.control_key() && m.shift_key();
+        let hotkey = input::is_hotkey(m);
         let code = ev.physical_key;
         let edited = match &ev.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.close_search();
                 return;
             }
-            _ if ctrl_shift && code == PhysicalKey::Code(KeyCode::KeyF) => {
+            _ if hotkey && code == PhysicalKey::Code(KeyCode::KeyF) => {
                 self.close_search();
                 return;
             }
@@ -1010,7 +1016,7 @@ impl State {
                 self.search_find(Direction::Right);
                 return;
             }
-            _ if ctrl_shift && code == PhysicalKey::Code(KeyCode::KeyV) => {
+            _ if hotkey && code == PhysicalKey::Code(KeyCode::KeyV) => {
                 let text = self.clipboard.as_mut().and_then(|c| c.get_text().ok());
                 if let (Some(t), Some(s)) = (text, self.search.as_mut()) {
                     s.paste(&t);
@@ -1023,13 +1029,13 @@ impl State {
                 }
                 true
             }
-            Key::Named(NamedKey::Space) if !m.control_key() && !m.alt_key() => {
+            Key::Named(NamedKey::Space) if !m.control_key() && !m.alt_key() && !m.super_key() => {
                 if let Some(s) = self.search.as_mut() {
                     s.push(' ');
                 }
                 true
             }
-            Key::Character(c) if !m.control_key() && !m.alt_key() => {
+            Key::Character(c) if !m.control_key() && !m.alt_key() && !m.super_key() => {
                 if let Some(s) = self.search.as_mut() {
                     c.chars().for_each(|ch| s.push(ch));
                 }
@@ -1076,9 +1082,10 @@ impl State {
         }
     }
 
-    /// Ctrl held over a link: underline it and show a hand cursor.
+    /// Link modifier (Cmd on macOS, Ctrl elsewhere) held over a link:
+    /// underline it and show a hand cursor.
     fn update_hover_link(&mut self) {
-        let link = if self.mods.control_key() && self.menu.is_none() && !self.selecting {
+        let link = if input::link_mod(self.mods) && self.menu.is_none() && !self.selecting {
             self.link_under_mouse()
         } else {
             None
@@ -1129,6 +1136,16 @@ impl State {
         {
             self.start_saver();
         }
+    }
+
+    /// Keep the CRT hum in step with the settings: on while the sound and
+    /// hum settings are on, fading out as the set powers off.
+    fn sync_hum(&mut self) {
+        let on = self.sound.enabled
+            && self.sound.hum
+            && !self.screenshot_run
+            && self.power_off_at.is_none();
+        self.audio.set_hum(on.then_some(self.sound.volume));
     }
 
     fn play(&mut self, s: Sound) {
@@ -1539,10 +1556,11 @@ impl State {
             return;
         }
 
-        // Ctrl+click opens a link (Ctrl+Shift+click inside mouse-aware apps).
+        // Ctrl+click (Cmd+click on macOS) opens a link; add Shift inside
+        // mouse-aware apps.
         if pressed
             && button == MouseButton::Left
-            && self.mods.control_key()
+            && input::link_mod(self.mods)
             && !self.reporting_mouse()
             && let Some((_, url)) = self.link_under_mouse()
         {
@@ -2222,6 +2240,7 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        st.sync_hum();
         st.audio.idle(Instant::now());
         st.check_saver(Instant::now());
         let save_due = st.autosave(Instant::now());
