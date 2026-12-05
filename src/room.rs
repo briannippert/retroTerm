@@ -177,6 +177,33 @@ pub struct Webcam {
     shared: Arc<Shared>,
 }
 
+/// Why the webcam can't be used from this process, if it can't.
+///
+/// macOS terminates any process that touches the camera without a camera
+/// usage description, and only an app bundle carries one (retroTerm.app's
+/// Info.plist). A bare binary run from a terminal would be killed outright,
+/// so the webcam is refused there instead.
+pub fn unavailable_reason() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        let exe = std::env::current_exe().ok()?;
+        if !in_app_bundle(&exe) {
+            return Some("the webcam needs retroTerm.app on macOS");
+        }
+    }
+    None
+}
+
+/// Whether `exe` sits in an app bundle: Something.app/Contents/MacOS/exe.
+fn in_app_bundle(exe: &std::path::Path) -> bool {
+    let mut parts = exe.ancestors().skip(1);
+    let macos = parts.next().and_then(|p| p.file_name());
+    let contents = parts.next().and_then(|p| p.file_name());
+    let app = parts.next().and_then(|p| p.extension());
+    macos.is_some_and(|n| n == "MacOS")
+        && contents.is_some_and(|n| n == "Contents")
+        && app.is_some_and(|e| e == "app")
+}
+
 impl Webcam {
     pub fn start() -> Webcam {
         let shared = Arc::new(Shared {
@@ -359,6 +386,18 @@ mod tests {
                 "{fmt:?} {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn app_bundle_detection() {
+        use std::path::Path;
+        assert!(in_app_bundle(Path::new(
+            "/Applications/retroTerm.app/Contents/MacOS/retroterm"
+        )));
+        assert!(!in_app_bundle(Path::new(
+            "/Users/me/retroTerm/target/release/retroterm"
+        )));
+        assert!(!in_app_bundle(Path::new("/x/Contents/MacOS/retroterm")));
     }
 
     #[test]

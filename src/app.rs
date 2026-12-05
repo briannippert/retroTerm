@@ -31,7 +31,7 @@ use crate::render::atlas::FontRaster;
 use crate::render::crt::{CrtUniforms, PersistUniforms};
 use crate::render::grid::{self, CursorStyle, Marks, Palette};
 use crate::render::{Geometry, Layout, OVERSCAN, Renderer, crt_map};
-use crate::room::{CamStatus, Room, Webcam};
+use crate::room::{self, CamStatus, Room, Webcam};
 use crate::saver::Saver;
 use crate::search::{self, LinkFinder, Search};
 use crate::session::{Session, SessionOptions, TabId, TermSize, UserEvent};
@@ -648,6 +648,10 @@ impl State {
         }
         let want_cam = self.crt.webcam && self.crt.enabled && !self.screenshot_run;
         match (&self.webcam, want_cam) {
+            (None, true) if let Some(why) = room::unavailable_reason() => {
+                self.crt.webcam = false;
+                self.toast(format!("Can't use the webcam: {why}"));
+            }
             (None, true) => {
                 self.webcam = Some(Webcam::start());
                 if self.crt.room_light <= 0.0 {
