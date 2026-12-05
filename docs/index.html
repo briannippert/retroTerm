@@ -261,7 +261,7 @@
       <div class="card"><h3>Live tuning</h3><p>Right-click for a cascading menu of live sliders for every effect, built-in presets, and up to nine of your own saved looks.</p></div>
       <div class="card"><h3>Degauss</h3><p><kbd>Ctrl+Shift+D</kbd> shakes the picture, swirls rainbow blotches across it, and plays the matching “bwong”.</p></div>
       <div class="card"><h3>Burn-in</h3><p>Optional. Text that stays put for minutes slowly burns into the phosphor and heals over about half an hour.</p></div>
-      <div class="card"><h3>Synthesized sound</h3><p>Relay thunk and mains hum at power-on, a zap at power-off, a PC-speaker bell and optional key clicks. No audio files; it's all generated in code.</p></div>
+      <div class="card"><h3>Synthesized sound</h3><p>Relay thunk and mains hum at power-on, a zap at power-off, a PC-speaker bell, optional key clicks and an optional flyback whine. No audio files; it's all generated in code.</p></div>
       <div class="card"><h3>Screen savers</h3><p>A starfield, character rain, a bouncing logo or a blank tube, all drawn as text inside the CRT.</p></div>
       <div class="card"><h3>Tabs</h3><p>Shell-titled tabs with a ♪ marker for background bells. New tabs open in the current directory.</p></div>
       <div class="card"><h3>Find &amp; links</h3><p>Regex search through the scrollback with live highlighting. <kbd>Ctrl</kbd>+click opens URLs and OSC 8 hyperlinks, even when they wrap.</p></div>
@@ -290,24 +290,25 @@
 <section id="download">
   <div class="wrap">
     <h2>Download</h2>
-    <p class="lead">CI builds packages for all three platforms on every push. Tagged versions are attached to a release.</p>
+    <p class="lead">Every build of <code>main</code> is published as a release with packages for all three platforms. These buttons get the newest one; older builds are on the <a href="@PROJECT_URL@/-/releases">releases page</a>.</p>
     <div class="platforms">
       <div class="card">
         <h3>Linux</h3>
         <div class="pkg"><code>.deb</code> and <code>.tar.gz</code> (x86_64)</div>
-        <a class="btn" href="@PROJECT_URL@/-/releases">Releases →</a>
+        <a class="btn" href="@PROJECT_URL@/-/releases/permalink/latest/downloads/retroterm-linux-x86_64.deb">▼ .deb</a>
+        <a class="btn" href="@PROJECT_URL@/-/releases/permalink/latest/downloads/retroterm-linux-x86_64.tar.gz">▼ .tar.gz</a>
         <div class="note">Installs a desktop entry with amber, white and color quick-launch actions.</div>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <div class="pkg">Universal <code>.dmg</code> (Apple Silicon + Intel)</div>
-        <a class="btn" href="@PROJECT_URL@/-/releases">Releases →</a>
+        <a class="btn" href="@PROJECT_URL@/-/releases/permalink/latest/downloads/retroterm-macos-universal.dmg">▼ .dmg</a>
         <div class="note">The app isn't notarized. The first time, right-click retroTerm.app and choose <b>Open</b>.</div>
       </div>
       <div class="card">
         <h3>Windows</h3>
         <div class="pkg"><code>.zip</code> with <code>retroterm.exe</code> (x86_64)</div>
-        <a class="btn" href="@PROJECT_URL@/-/releases">Releases →</a>
+        <a class="btn" href="@PROJECT_URL@/-/releases/permalink/latest/downloads/retroterm-windows-x86_64.zip">▼ .zip</a>
         <div class="note">There's no console window, so <code>--help</code> output isn't visible.</div>
       </div>
     </div>
@@ -340,7 +341,7 @@
 <section id="keys">
   <div class="wrap">
     <h2>Hotkeys</h2>
-    <p class="lead">Everything is also in the right-click menu, and the underlined letters jump straight to an item.</p>
+    <p class="lead">Everything is also in the right-click menu, and the underlined letters jump straight to an item. <span id="keys-os">On macOS, use <kbd>Cmd</kbd> in place of <kbd>Ctrl+Shift</kbd>.</span></p>
     <div class="two">
       <table>
         <tr><th>Keys</th><th>Action</th></tr>
@@ -373,6 +374,17 @@
 </footer>
 
 <script>
+  // On a Mac, show the Mac shortcuts: Cmd in place of Ctrl+Shift, Cmd+click.
+  const isMac = /Mac|iPhone|iPad/.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent);
+  if (isMac) {
+    document.querySelectorAll('kbd').forEach(k => {
+      if (k.closest('#keys-os')) return;
+      k.textContent = k.textContent.replace(/^Ctrl\+Shift\+/, 'Cmd+').replace(/^Ctrl$/, 'Cmd');
+    });
+    const note = document.getElementById('keys-os');
+    if (note) note.textContent = 'Showing macOS shortcuts.';
+  }
+
   // Phosphor picker
   const root = document.documentElement;
   const buttons = document.querySelectorAll('.picker button');

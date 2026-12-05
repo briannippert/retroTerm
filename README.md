@@ -73,6 +73,8 @@ The icon source is `packaging/retroterm.svg`. After editing it, regenerate the P
 
 ## Hotkeys
 
+On macOS, use **Cmd** in place of **Ctrl+Shift** (Cmd+C / Cmd+V to copy and paste, Cmd+T for a new tab, and so on) and **Cmd+click** to open links. Cmd+Shift+[ / ] also switch tabs there.
+
 | Keys | Action |
 |---|---|
 | Right-click, Ctrl+Shift+M, Menu key | Open the menu |
@@ -123,8 +125,9 @@ retroTerm makes the noises an old monitor made. All of them are synthesized in c
 * **Power off:** a falling zap as the picture collapses.
 * **Bell:** a PC-speaker square-wave beep. A burst of bells beeps once.
 * **Key clicks** (off by default): a short mechanical click for each key you type.
+* **CRT hum** (off by default): the steady high-pitched whine of a running set, from the flyback transformer at the 15.7 kHz line rate, plus a faint mains buzz. It fades in and out, and follows the volume setting.
 
-The **Sound** submenu turns sound effects and key clicks on or off, sets the volume (Quiet, Medium or Loud) and has a **Test sound** button that plays a degauss "bwong". These choices are saved with your other settings, under `[sound]`. retroTerm opens the audio device only when the first sound plays, and pauses it when nothing is playing. If there's no audio device, it stays silent.
+The **Sound** submenu turns sound effects, key clicks and the CRT hum on or off, sets the volume (Quiet, Medium or Loud) and has a **Test sound** button that plays a degauss "bwong". These choices are saved with your other settings, under `[sound]`. retroTerm opens the audio device only when the first sound plays, and pauses it when nothing is playing (the hum keeps it open while it's on). If there's no audio device, it stays silent.
 
 ## Find and links
 
@@ -147,7 +150,7 @@ Hold **Ctrl** over a URL to underline it, then **Ctrl+click** to open it in your
   * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, convergence, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus the **Tube** submenu, **Degauss**, animation toggles and a reset. Drag or click a bar, scroll over it, or use ←/→.
   * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, followed by your own saved looks. A dot marks the one your settings match. **Save current look** adds your current settings as "My look 1", "My look 2" and so on (up to 9). **Delete this look** removes the selected one.
   * **View:** text size, fullscreen and the screen saver. In fullscreen there's no bezel and the picture fills the whole screen.
-  * **Sound:** sound effects, key clicks, volume and a test sound.
+  * **Sound:** sound effects, key clicks, CRT hum, volume and a test sound.
   * **New window, Save settings, About.** Save settings writes the current look, text size and window size to your config file, keeping your comments. You rarely need it: when you quit, retroTerm writes back anything you changed, so the next launch starts where you left off. Settings you didn't touch, including one-off flags like `--phosphor`, aren't saved.
 
   Keys: ↑/↓ move, → opens a submenu, ← closes it, Enter or Space activates, Esc closes, and the underlined letter jumps straight to an item.

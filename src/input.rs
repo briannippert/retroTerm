@@ -26,6 +26,44 @@ impl Mods {
     }
 }
 
+// ---------------------------------------------------------------- hotkeys
+//
+// retroTerm's own shortcuts follow the platform: Cmd+<key> on macOS (Shift
+// optional, so Cmd+Shift+[ works too), Ctrl+Shift+<key> elsewhere, where
+// plain Ctrl+<key> belongs to the shell. Links open with Cmd+click on macOS
+// (Ctrl+click is a right-click there) and Ctrl+click elsewhere.
+
+pub const MAC: bool = cfg!(target_os = "macos");
+
+/// A shortcut label for a hotkey letter: "Cmd+C" or "Ctrl+Shift+C".
+macro_rules! hk {
+    ($k:literal) => {
+        if $crate::input::MAC {
+            concat!("Cmd+", $k)
+        } else {
+            concat!("Ctrl+Shift+", $k)
+        }
+    };
+}
+pub(crate) use hk;
+
+/// How to open a link, for menu labels.
+pub const LINK_CLICK: &str = if MAC { "Cmd+click" } else { "Ctrl+click" };
+
+/// Whether `m` is the hotkey modifier combination for this platform.
+pub fn is_hotkey(m: ModifiersState) -> bool {
+    if MAC {
+        m.super_key() && !m.control_key() && !m.alt_key()
+    } else {
+        m.control_key() && m.shift_key()
+    }
+}
+
+/// Whether the link modifier (Cmd on macOS, Ctrl elsewhere) is held.
+pub fn link_mod(m: ModifiersState) -> bool {
+    if MAC { m.super_key() } else { m.control_key() }
+}
+
 fn with_alt(mods: Mods, bytes: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(bytes.len() + 1);
     if mods.alt {
@@ -339,5 +377,16 @@ mod tests {
     fn paste_modes() {
         assert_eq!(encode_paste("a\nb", false), b"a\rb");
         assert_eq!(encode_paste("a\x1bb", true), b"\x1b[200~ab\x1b[201~");
+    }
+
+    #[test]
+    fn hotkey_modifier_follows_the_platform() {
+        use ModifiersState as M;
+        assert_eq!(is_hotkey(M::SUPER), MAC);
+        assert_eq!(is_hotkey(M::SUPER | M::SHIFT), MAC);
+        assert_eq!(is_hotkey(M::CONTROL | M::SHIFT), !MAC);
+        assert!(!is_hotkey(M::CONTROL), "plain Ctrl belongs to the shell");
+        assert_eq!(link_mod(M::SUPER), MAC);
+        assert_eq!(link_mod(M::CONTROL), !MAC);
     }
 }

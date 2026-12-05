@@ -242,6 +242,8 @@ pub struct SoundConfig {
     pub volume: f32,
     /// A click for every key typed.
     pub key_clicks: bool,
+    /// The steady high-pitched whine of a running CRT.
+    pub hum: bool,
 }
 
 impl Default for SoundConfig {
@@ -250,6 +252,7 @@ impl Default for SoundConfig {
             enabled: true,
             volume: 0.5,
             key_clicks: false,
+            hum: false,
         }
     }
 }
@@ -880,6 +883,7 @@ pub fn update_config_text(
         bs.map(|b| b.key_clicks),
         Value::from(s.key_clicks),
     );
+    put_if(t, "hum", s.hum, bs.map(|b| b.hum), Value::from(s.hum));
 
     let (s, bs) = (&p.screensaver, base.map(|b| &b.screensaver));
     let t = &mut doc["screensaver"];
@@ -1096,6 +1100,7 @@ mod tests {
         let snd = SoundConfig {
             volume: 0.25,
             key_clicks: true,
+            hum: true,
             ..SoundConfig::default()
         };
         let saved = Persisted {

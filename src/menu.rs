@@ -6,6 +6,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::input::{self, hk};
+
 use crate::config::{
     CrtConfig, Look, MaskType, Param, Phosphor, Preset, SaverKind, ScreensaverConfig, SoundConfig,
     TubeShape,
@@ -46,6 +48,7 @@ pub enum Action {
     CopyLink,
     ToggleSound,
     ToggleKeyClicks,
+    ToggleHum,
     SetVolume(f32),
     TestSound,
     Degauss,
@@ -215,6 +218,11 @@ fn with_swatch(item: Item, s: Swatch) -> Item {
     }
 }
 
+/// A line of the About panel's key list.
+fn keys(keys: &str, what: &str) -> Item {
+    Item::Text(format!("{keys:<22}{what}"))
+}
+
 /// Title and items for a panel.
 pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
     let crt = &ctx.crt;
@@ -225,22 +233,16 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 .iter()
                 .flat_map(|_| {
                     [
-                        action("Open link", "Ctrl+click", Action::OpenLink),
+                        action("Open link", input::LINK_CLICK, Action::OpenLink),
                         action("Copy link address", "", Action::CopyLink),
                         Item::Separator,
                     ]
                 })
                 .chain([
-                    with_enabled(
-                        action("Copy", "Ctrl+Shift+C", Action::Copy),
-                        ctx.has_selection,
-                    ),
-                    with_enabled(
-                        action("Paste", "Ctrl+Shift+V", Action::Paste),
-                        ctx.can_paste,
-                    ),
+                    with_enabled(action("Copy", hk!("C"), Action::Copy), ctx.has_selection),
+                    with_enabled(action("Paste", hk!("V"), Action::Paste), ctx.can_paste),
                     action("Select all", "", Action::SelectAll),
-                    action("Find...", "Ctrl+Shift+F", Action::Find),
+                    action("Find...", hk!("F"), Action::Find),
                     action("Clear scrollback", "", Action::ClearScrollback),
                     Item::Separator,
                     Item::Submenu {
@@ -264,8 +266,8 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                         id: PanelId::Sound,
                     },
                     Item::Separator,
-                    action("New tab", "Ctrl+Shift+T", Action::NewTab),
-                    action("Close tab", "Ctrl+Shift+W", Action::CloseTab),
+                    action("New tab", hk!("T"), Action::NewTab),
+                    action("Close tab", hk!("W"), Action::CloseTab),
                     action("New window", "", Action::NewWindow),
                     action("Save settings", "", Action::SaveSettings),
                     action("About retroTerm", "", Action::About),
@@ -307,7 +309,7 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
             items.push(Item::Separator);
             items.push(marked(
                 "CRT effects",
-                "Ctrl+Shift+E",
+                hk!("E"),
                 Action::ToggleEffects,
                 Mark::Check(crt.enabled),
             ));
@@ -327,7 +329,7 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 label: "Tube",
                 id: PanelId::Tube,
             });
-            items.push(action("Degauss", "Ctrl+Shift+D", Action::Degauss));
+            items.push(action("Degauss", hk!("D"), Action::Degauss));
             items.push(marked(
                 "Animate flicker & noise",
                 "",
@@ -458,6 +460,10 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                     ),
                     snd.enabled,
                 ),
+                with_enabled(
+                    marked("CRT hum", "", Action::ToggleHum, Mark::Check(snd.hum)),
+                    snd.enabled,
+                ),
                 Item::Separator,
             ];
             items.extend(VOLUMES.iter().map(|&(label, v)| {
@@ -481,9 +487,9 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
         PanelId::View => (
             "View".into(),
             vec![
-                action("Larger text", "Ctrl+Shift+=", Action::FontLarger),
-                action("Smaller text", "Ctrl+Shift+-", Action::FontSmaller),
-                action("Reset text size", "Ctrl+Shift+0", Action::FontReset),
+                action("Larger text", hk!("="), Action::FontLarger),
+                action("Smaller text", hk!("-"), Action::FontSmaller),
+                action("Reset text size", hk!("0"), Action::FontReset),
                 Item::Separator,
                 marked(
                     "Fullscreen",
@@ -503,16 +509,16 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 Item::Text(format!("retroTerm {}", env!("CARGO_PKG_VERSION"))),
                 Item::Text("A terminal emulator in a CRT.".into()),
                 Item::Separator,
-                Item::Text("Right-click, Ctrl+Shift+M  Menu".into()),
-                Item::Text("Ctrl+Shift+C / V      Copy / paste".into()),
-                Item::Text("Ctrl+Shift+P          Next phosphor".into()),
-                Item::Text("Ctrl+Shift+E          Effects on/off".into()),
-                Item::Text("Ctrl+Shift+= - 0      Text size".into()),
-                Item::Text("Shift+PgUp / PgDn     Scrollback".into()),
-                Item::Text("Shift+drag            Select in apps".into()),
-                Item::Text("Ctrl+Shift+F          Find".into()),
-                Item::Text("Ctrl+Shift+D          Degauss".into()),
-                Item::Text("F11                   Fullscreen".into()),
+                Item::Text(format!("Right-click, {:<12}Menu", hk!("M"))),
+                keys(hk!("C / V"), "Copy / paste"),
+                keys(hk!("P"), "Next phosphor"),
+                keys(hk!("E"), "Effects on/off"),
+                keys(hk!("= - 0"), "Text size"),
+                keys("Shift+PgUp / PgDn", "Scrollback"),
+                keys("Shift+drag", "Select in apps"),
+                keys(hk!("F"), "Find"),
+                keys(hk!("D"), "Degauss"),
+                keys("F11", "Fullscreen"),
                 Item::Separator,
                 action("OK", "", Action::CloseMenu),
             ],
