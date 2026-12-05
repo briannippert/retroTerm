@@ -25,7 +25,7 @@ use crate::config::{
     ScreensaverConfig, ShellConfig, SoundConfig, TubeShape,
 };
 use crate::input::{self, Mods, encode_key, encode_mouse, encode_paste, mouse_btn};
-use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast};
+use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast, UpdateStatus};
 use crate::prompt::NamePrompt;
 use crate::render::atlas::FontRaster;
 use crate::render::crt::{CrtUniforms, PersistUniforms};
@@ -37,6 +37,7 @@ use crate::search::{self, LinkFinder, Search};
 use crate::session::{Session, SessionOptions, TabId, TermSize, UserEvent};
 use crate::sound::{self, Audio, Sound};
 use crate::tabs::{self, Hit};
+use crate::update;
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BLINK: Duration = Duration::from_millis(530);
@@ -251,6 +252,9 @@ struct State {
     /// Picture level last frame, and the last static tick.
     picture_level: f32,
     tick_at: Instant,
+    /// The updater's state, and the newer release once one is found.
+    update: UpdateStatus,
+    update_release: Option<update::Release>,
 }
 
 /// Warm-up time constant: most of the drift is over in ~15 s.
@@ -396,6 +400,8 @@ impl App {
             room_avg: [0.0; 3],
             picture_level: 0.0,
             tick_at: now,
+            update: UpdateStatus::Idle,
+            update_release: None,
             screenshot: std::env::var_os("RETROTERM_SCREENSHOT").map(|p| {
                 let delay = std::env::var("RETROTERM_SCREENSHOT_DELAY")
                     .ok()
@@ -415,6 +421,11 @@ impl App {
         st.relayout();
         if st.power_on_at.is_some() {
             st.play(Sound::PowerOn);
+        }
+        update::clean_up();
+        if self.cfg.update.check && !st.screenshot_run && st.bench.is_none() && update::check_due()
+        {
+            st.check_update(false);
         }
         Ok(st)
     }
@@ -1005,6 +1016,12 @@ impl State {
             Action::PrevTab => self.cycle_tab(-1),
             Action::SelectTab(i) => self.switch_tab(i),
             Action::NewWindow => self.new_window(),
+            Action::CheckUpdate => self.check_update(true),
+            Action::InstallUpdate => self.install_update(),
+            Action::RestartForUpdate => match update::relaunch() {
+                Ok(()) => self.begin_power_off(),
+                Err(e) => self.toast(format!("Restart failed: {e}")),
+            },
             Action::SaveSettings => self.save_settings(),
             Action::About => {
                 let metrics = self.menu_metrics();
@@ -1518,6 +1535,82 @@ impl State {
         }
     }
 
+    // ------------------------------------------------------------ updates
+
+    /// Ask GitHub for a newer release in the background. Automatic checks
+    /// stay quiet unless there is one.
+    fn check_update(&mut self, manual: bool) {
+        if matches!(
+            self.update,
+            UpdateStatus::Checking | UpdateStatus::Installing
+        ) {
+            return;
+        }
+        self.update = UpdateStatus::Checking;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = update::check().map_err(|e| format!("{e:#}"));
+            let _ = proxy.send_event(UserEvent::Update(update::Event::Checked { manual, result }));
+        });
+    }
+
+    fn install_update(&mut self) {
+        let Some(rel) = self.update_release.clone() else {
+            return;
+        };
+        if rel.asset.is_none() {
+            self.open_url(&rel.page);
+            return;
+        }
+        self.update = UpdateStatus::Installing;
+        self.toast(format!("Downloading {}...", rel.tag));
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = update::install(&rel).map_err(|e| format!("{e:#}"));
+            let _ = proxy.send_event(UserEvent::Update(update::Event::Installed(result)));
+        });
+    }
+
+    fn on_update_event(&mut self, ev: update::Event) {
+        match ev {
+            update::Event::Checked { manual, result } => match result {
+                Ok(Some(rel)) => {
+                    self.update = UpdateStatus::Available(rel.tag.clone(), rel.asset.is_some());
+                    self.toast(format!("retroTerm {} is available: see the menu", rel.tag));
+                    self.update_release = Some(rel);
+                }
+                Ok(None) => {
+                    self.update = UpdateStatus::Idle;
+                    if manual {
+                        self.toast(format!("retroTerm {} is up to date", update::current()));
+                    }
+                }
+                Err(e) => {
+                    self.update = UpdateStatus::Idle;
+                    log::warn!("update check failed: {e}");
+                    if manual {
+                        self.toast(format!("Update check failed: {e}"));
+                    }
+                }
+            },
+            update::Event::Installed(Ok(msg)) => {
+                self.update = UpdateStatus::Installed;
+                self.toast(format!("{msg}: restart from the menu to finish"));
+            }
+            update::Event::Installed(Err(e)) => {
+                if let Some(rel) = &self.update_release {
+                    self.update = UpdateStatus::Available(rel.tag.clone(), true);
+                }
+                self.toast(format!("Update failed: {e}"));
+            }
+        }
+        let (ctx, metrics) = (self.menu_ctx(), self.menu_metrics());
+        if let Some(menu) = self.menu.as_mut() {
+            menu.refresh(ctx, &metrics);
+        }
+        self.damage();
+    }
+
     fn toast(&mut self, text: String) {
         let metrics = self.menu_metrics();
         self.toast = Some(Toast::new(text, &metrics, Instant::now()));
@@ -1562,6 +1655,7 @@ impl State {
             screensaver: self.screensaver.clone(),
             looks: self.looks.clone(),
             fast_display: self.refresh_hz().is_some_and(|hz| hz >= 100.0),
+            update: self.update.clone(),
         }
     }
 
@@ -2458,9 +2552,13 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
         if let Some(st) = self.state.as_mut() {
-            let UserEvent::Term(id, ev) = event;
-            log::debug!("term event (tab {id}): {ev:?}");
-            st.on_term_event(id, ev);
+            match event {
+                UserEvent::Term(id, ev) => {
+                    log::debug!("term event (tab {id}): {ev:?}");
+                    st.on_term_event(id, ev);
+                }
+                UserEvent::Update(ev) => st.on_update_event(ev),
+            }
         }
     }
 

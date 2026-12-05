@@ -110,6 +110,20 @@ pub struct Config {
     #[serde(rename = "look")]
     pub looks: Vec<Look>,
     pub scrollback: Scrollback,
+    pub update: UpdateConfig,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Look for a new release on GitHub at startup, at most once a day.
+    pub check: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { check: true }
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

@@ -66,6 +66,24 @@ pub enum Action {
     Saver(SaverKind),
     SaverMinutes(u32),
     SaverPreview,
+    CheckUpdate,
+    /// Install the available update (or open its page, if it has no
+    /// package for this platform).
+    InstallUpdate,
+    RestartForUpdate,
+}
+
+/// Where the updater is, for its menu item.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    /// A newer release: its tag, and whether it has a package to install.
+    Available(String, bool),
+    Installing,
+    /// Installed; a restart runs the new version.
+    Installed,
 }
 
 /// Idle times offered in the Screen saver menu, minutes.
@@ -163,6 +181,27 @@ pub struct MenuContext {
     pub looks: Vec<Look>,
     /// The display refreshes fast enough (100 Hz+) for beam simulation.
     pub fast_display: bool,
+    pub update: UpdateStatus,
+}
+
+fn update_item(s: &UpdateStatus) -> Item {
+    match s {
+        UpdateStatus::Idle => action("Check for updates", "", Action::CheckUpdate),
+        UpdateStatus::Checking => with_enabled(
+            action("Checking for updates...", "", Action::CheckUpdate),
+            false,
+        ),
+        UpdateStatus::Available(tag, true) => {
+            action(&format!("Update to {tag}"), "", Action::InstallUpdate)
+        }
+        UpdateStatus::Available(tag, false) => {
+            action(&format!("Download {tag}..."), "", Action::InstallUpdate)
+        }
+        UpdateStatus::Installing => {
+            with_enabled(action("Updating...", "", Action::InstallUpdate), false)
+        }
+        UpdateStatus::Installed => action("Restart to update", "", Action::RestartForUpdate),
+    }
 }
 
 fn action(label: &str, hint: &'static str, action: Action) -> Item {
@@ -281,6 +320,7 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                     action("Close tab", hk!("W"), Action::CloseTab),
                     action("New window", "", Action::NewWindow),
                     action("Save settings", "", Action::SaveSettings),
+                    update_item(&ctx.update),
                     action("About retroTerm", "", Action::About),
                     action("Quit", "", Action::Quit),
                 ])
@@ -1358,6 +1398,7 @@ mod tests {
             can_paste: true,
             fullscreen: false,
             fast_display: true,
+            update: UpdateStatus::Idle,
             link: None,
             sound: SoundConfig::default(),
             screensaver: ScreensaverConfig::default(),
