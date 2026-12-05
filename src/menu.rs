@@ -66,6 +66,24 @@ pub enum Action {
     Saver(SaverKind),
     SaverMinutes(u32),
     SaverPreview,
+    CheckUpdate,
+    /// Install the available update (or open its page, if it has no
+    /// package for this platform).
+    InstallUpdate,
+    RestartForUpdate,
+}
+
+/// Where the updater is, for its menu item.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    /// A newer release: its tag, and whether it has a package to install.
+    Available(String, bool),
+    Installing,
+    /// Installed; a restart runs the new version.
+    Installed,
 }
 
 /// Idle times offered in the Screen saver menu, minutes.
@@ -163,6 +181,27 @@ pub struct MenuContext {
     pub looks: Vec<Look>,
     /// The display refreshes fast enough (100 Hz+) for beam simulation.
     pub fast_display: bool,
+    pub update: UpdateStatus,
+}
+
+fn update_item(s: &UpdateStatus) -> Item {
+    match s {
+        UpdateStatus::Idle => action("Check for updates", "", Action::CheckUpdate),
+        UpdateStatus::Checking => with_enabled(
+            action("Checking for updates...", "", Action::CheckUpdate),
+            false,
+        ),
+        UpdateStatus::Available(tag, true) => {
+            action(&format!("Update to {tag}"), "", Action::InstallUpdate)
+        }
+        UpdateStatus::Available(tag, false) => {
+            action(&format!("Download {tag}..."), "", Action::InstallUpdate)
+        }
+        UpdateStatus::Installing => {
+            with_enabled(action("Updating...", "", Action::InstallUpdate), false)
+        }
+        UpdateStatus::Installed => action("Restart to update", "", Action::RestartForUpdate),
+    }
 }
 
 fn action(label: &str, hint: &'static str, action: Action) -> Item {
@@ -281,6 +320,7 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                     action("Close tab", hk!("W"), Action::CloseTab),
                     action("New window", "", Action::NewWindow),
                     action("Save settings", "", Action::SaveSettings),
+                    update_item(&ctx.update),
                     action("About retroTerm", "", Action::About),
                     action("Quit", "", Action::Quit),
                 ])
@@ -1153,11 +1193,12 @@ impl Menu {
         let (title, items) = build(id, &self.ctx);
         let mut child = Panel::new(id, title, items, now);
         let p = &self.panels[parent];
+        let (pw, _) = p.size_px(m);
         let (cw, _) = child.size_px(m);
-        let x = match child_side(p, cw, m) {
-            Side::Right => p.x + p.size_px(m).0 - m.cell_w,
-            Side::Left => p.x - cw + m.cell_w,
-        };
+        let mut x = p.x + pw - m.cell_w;
+        if x + cw > m.bounds[2] {
+            x = p.x - cw + m.cell_w;
+        }
         let y = p.y + item as f32 * m.cell_h;
         place(&mut child, x, y, m);
         if hover_first {
@@ -1251,36 +1292,18 @@ impl Menu {
         match key {
             Key::Up => self.top_mut().move_hover(-1),
             Key::Down => self.top_mut().move_hover(1),
-            // Sliders: Left/Right always step down/up.
-            Key::Left | Key::Right if matches!(item, Some(Item::Slider { .. })) => {
-                let step = if key == Key::Left { -1 } else { 1 };
-                return self.top().step_slider(hovered?, step);
-            }
-            // Otherwise the arrows follow the panels: the one pointing at
-            // where a submenu opens opens it, the one pointing back at the
-            // parent closes this panel. Submenus flip left near the right
-            // edge, so which arrow does what depends on the layout.
-            Key::Left | Key::Right => {
-                let side = if key == Key::Left { Side::Left } else { Side::Right };
-                if let Some(Item::Submenu { id, .. }) = item {
-                    let (title, items) = build(id, &self.ctx);
-                    let cw = Panel::new(id, title, items, now).size_px(m).0;
-                    if side == child_side(self.top(), cw, m) {
-                        self.open_child(depth, hovered?, m, now, true);
-                        return None;
-                    }
+            Key::Right => match item {
+                Some(Item::Submenu { .. }) => self.open_child(depth, hovered?, m, now, true),
+                Some(Item::Slider { .. }) => return self.top().step_slider(hovered?, 1),
+                _ => {}
+            },
+            Key::Left => match item {
+                Some(Item::Slider { .. }) => return self.top().step_slider(hovered?, -1),
+                _ if depth > 0 => {
+                    self.panels.pop();
                 }
-                if depth > 0 {
-                    let parent_side = if self.top().x < self.panels[depth - 1].x {
-                        Side::Right
-                    } else {
-                        Side::Left
-                    };
-                    if side == parent_side {
-                        self.panels.pop();
-                    }
-                }
-            }
+                _ => {}
+            },
             Key::Enter => match item {
                 Some(Item::Submenu { .. }) => self.open_child(depth, hovered?, m, now, true),
                 Some(Item::Action {
@@ -1313,23 +1336,6 @@ impl Menu {
 }
 
 /// Position a panel at (x, y), shifted to stay inside the bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
-    Left,
-    Right,
-}
-
-/// Which side of `parent` a submenu `child_w` pixels wide opens on: the
-/// right, unless that would run past the right edge of the bounds.
-fn child_side(parent: &Panel, child_w: f32, m: &Metrics) -> Side {
-    let x = parent.x + parent.size_px(m).0 - m.cell_w;
-    if x + child_w > m.bounds[2] {
-        Side::Left
-    } else {
-        Side::Right
-    }
-}
-
 fn place(p: &mut Panel, x: f32, y: f32, m: &Metrics) {
     let (w, h) = p.size_px(m);
     let [x0, y0, x1, y1] = m.bounds;
@@ -1392,6 +1398,7 @@ mod tests {
             can_paste: true,
             fullscreen: false,
             fast_display: true,
+            update: UpdateStatus::Idle,
             link: None,
             sound: SoundConfig::default(),
             screensaver: ScreensaverConfig::default(),
@@ -1560,39 +1567,6 @@ mod tests {
         assert!(menu.panels[1].x < menu.panels[0].x);
         let (w, _) = menu.panels[1].size_px(&M);
         assert!(menu.panels[1].x + w <= M.bounds[2]);
-    }
-
-    #[test]
-    fn arrows_follow_a_flipped_submenu() {
-        let now = Instant::now();
-        let mut menu = Menu::open(ctx(), (1590.0, 100.0), &M, now);
-        let phos = menu.panels[0]
-            .items
-            .iter()
-            .position(|i| {
-                matches!(
-                    i,
-                    Item::Submenu {
-                        id: PanelId::Phosphor,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        menu.panels[0].hover = Some(phos);
-        // The submenu would open to the left, so Right doesn't open it...
-        menu.key(Key::Right, &M, now);
-        assert_eq!(menu.panels.len(), 1);
-        // ...Left does.
-        menu.key(Key::Left, &M, now);
-        assert_eq!(menu.panels.len(), 2);
-        assert!(menu.panels[1].x < menu.panels[0].x);
-        // Left points away from the parent now: it stays open.
-        menu.key(Key::Left, &M, now);
-        assert_eq!(menu.panels.len(), 2);
-        // Right points back at the parent: it closes.
-        menu.key(Key::Right, &M, now);
-        assert_eq!(menu.panels.len(), 1);
     }
 
     #[test]

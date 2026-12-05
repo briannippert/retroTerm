@@ -22,6 +22,9 @@ volume = 0.5         # 0..1; the Sound menu offers 0.25 / 0.5 / 1.0
 key_clicks = false   # a mechanical click for every key typed
 hum = false          # the steady high-pitched whine of a running CRT
 
+[update]
+check = true         # look for a new release on GitHub at startup (once a day)
+
 [screensaver]
 kind = "starfield"   # off | starfield | rain | bounce | blank
 minutes = 10         # idle minutes (no keyboard/mouse input) before it starts

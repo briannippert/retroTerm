@@ -51,7 +51,9 @@ retroTerm uses `Px_IBM_VGA8.ttf` whenever it's installed: on macOS in `~/Library
 
 ## Updating to the latest build
 
-These scripts download the newest successful CI build of `main` from GitLab and install it:
+retroTerm checks GitHub for a new release when it starts (at most once a day) and shows a notice if there is one. The menu then offers **Update to vX.Y.Z**: it downloads the package for your platform and installs it over the running copy (the .deb asks for your password through `pkexec`), and **Restart to update** starts the new version. **Check for updates** in the menu checks right away. Turn the startup check off with `check = false` under `[update]`.
+
+From a checkout, these scripts download the newest successful CI build of `main` from GitLab and install it:
 
 ```sh
 packaging/update-linux.sh          # .deb via apt, or --tarball for ~/.local/bin

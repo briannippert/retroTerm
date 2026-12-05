@@ -22,6 +22,7 @@ pub type TabId = u64;
 #[derive(Debug)]
 pub enum UserEvent {
     Term(TabId, Event),
+    Update(crate::update::Event),
 }
 
 #[derive(Clone)]

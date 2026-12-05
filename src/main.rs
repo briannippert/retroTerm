@@ -14,6 +14,7 @@ mod search;
 mod session;
 mod sound;
 mod tabs;
+mod update;
 
 use std::path::PathBuf;
 

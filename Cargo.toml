@@ -16,9 +16,11 @@ log = "0.4.35"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 png = "0.18.1"
 pollster = "1.0.3"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip"] }
 wgpu = "30.0.2"
 winit = "0.30.13"
 
