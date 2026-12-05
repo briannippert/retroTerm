@@ -71,10 +71,11 @@ if ! out="$(glab job artifact "$REF" linux -R "$GITLAB_HOST/$PROJECT" -p "$tmp/x
     die "download failed: is there a successful linux build for '$REF', and are you logged in (glab auth status)?"
 fi
 
+# Older artifacts can hold several builds: take the highest version.
 if [ "$MODE" = deb ]; then
-    pkg="$(find "$tmp/x" -name 'retroterm_*_amd64.deb' | head -1)"
+    pkg="$(find "$tmp/x" -name 'retroterm_*_amd64.deb' | sort -V | tail -1)"
 else
-    pkg="$(find "$tmp/x" -name 'retroterm-*-linux-x86_64.tar.gz' | head -1)"
+    pkg="$(find "$tmp/x" -name 'retroterm-*-linux-x86_64.tar.gz' | sort -V | tail -1)"
 fi
 [ -n "$pkg" ] || die "the build has no $MODE package"
 echo ">> got $(basename "$pkg")"
