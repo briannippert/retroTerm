@@ -60,6 +60,8 @@ linux:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends libasound2-dev pkg-config >/dev/null
     - cargo test --locked
+    # target/ is cached, so clear out .debs from earlier pipelines.
+    - rm -rf target/deb
     - packaging/build-deb.sh
     - version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
     - name="retroterm-$version-linux-x86_64"
