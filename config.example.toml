@@ -52,6 +52,18 @@ custom_hue = 190     # degrees, for phosphor = "custom"
 custom_saturation = 0.75
 burn_in = 0          # 0..1; how visibly long-static text burns in (0 = off)
 beam_sim = false     # 120 Hz+ displays: draw the picture as a rolling 60 Hz beam scan
+text_mode = "native" # native | vga (16 lines per character) | ega (14) | cga (8): blocky text, one scanline per pixel row
+ghosting = 0         # 0..1 faint echo of the picture to the right (a mismatched cable)
+smear = 0            # 0..1 bright strokes trail to the right (video amplifier bandwidth)
+composite = false    # color phosphor: composite signal, with color bleed and dot crawl
+dust = 0             # 0..1 dust specks and smudges on the glass
+room_light = 0       # 0..1 room light on the glass: grayer blacks, a reflection, a lit bezel
+webcam = false       # take the room for the reflection from the webcam (a tiny, blurred view)
+tilt = 0             # -1..1 monitor controls: rotation,
+pincushion = 0       #   bowed sides,
+trapezoid = 0        #   and a top narrower or wider than the bottom
+warm_up = true       # after power-on, the picture brightens, sharpens and settles over ~15 s
+mode_switch = true   # text size, fullscreen and window size changes click a relay and re-sync the picture
 
 # Saved looks (Presets → Save current look) appear as:
 # [[look]]

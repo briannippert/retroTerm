@@ -56,9 +56,9 @@ linux:
     key: cargo-linux
     paths: [.cargo-home/registry, .cargo-home/git, target/]
   script:
-    # cpal (sound) links ALSA.
+    # cpal (sound) links ALSA; nokhwa (webcam) generates V4L2 bindings with libclang.
     - apt-get update -qq
-    - apt-get install -y -qq --no-install-recommends libasound2-dev pkg-config >/dev/null
+    - apt-get install -y -qq --no-install-recommends libasound2-dev pkg-config libclang-dev >/dev/null
     - cargo test --locked
     # target/ is cached, so clear out .debs from earlier pipelines.
     - rm -rf target/deb

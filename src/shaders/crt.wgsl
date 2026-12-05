@@ -10,6 +10,10 @@ struct Crt {
     g: vec4<f32>, // overscan (bezel), tube outline curvature, corner radius, degauss secs (<0 off)
     h: vec4<f32>, // scanline phase (px), mask type (0 grille, 1 slot, 2 shadow), cylindrical (0/1), HiDPI scale
     i: vec4<f32>, // beam-sim subframes per 60 Hz frame (<2 off), subframe index, frame gain (flicker × brightness), output is sRGB-encoded by hardware (0/1)
+    j: vec4<f32>, // ghosting, smear, dust, room light
+    k: vec4<f32>, // monitor controls: tilt, pincushion, trapezoid (-1..1); composite (0/1)
+    l: vec4<f32>, // warm-up (0 cold .. 1 warm), secs since a mode switch (<0 none), unused, frame number
+    m: vec4<f32>, // room's average color (linear rgb), unused
     swatch: array<vec4<f32>, 4>, // uv rects that keep their true color
 };
 
@@ -18,6 +22,9 @@ struct Crt {
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var<uniform> u: Crt;
 @group(0) @binding(4) var halo_tex: texture_2d<f32>;
+// The room in front of the screen, already mirrored: from the webcam, or a
+// stand-in room. Tiny and blurry by design.
+@group(0) @binding(5) var room_tex: texture_2d<f32>;
 
 const TAU: f32 = 6.2831853;
 // Mains (60 Hz) beating against a 59.94 Hz picture: one roll per ~16 s.
@@ -26,15 +33,31 @@ const HUM_BEAT_HZ: f32 = 0.06;
 // Barrel distortion: corners bulge out, edge midpoints stay put. A
 // cylindrical (flat-vertical) tube only bows the horizontal lines.
 // Must match `crt_map` in src/render/mod.rs (used for mouse picking).
-fn barrel(uv: vec2<f32>, k: f32) -> vec2<f32> {
+fn bend(uv: vec2<f32>, k: f32) -> vec2<f32> {
     let d = uv * 2.0 - 1.0;
     let x = select(d.x * (1.0 + k * d.y * d.y), d.x, u.h.z > 0.5);
-    let w = vec2<f32>(x, d.y * (1.0 + k * d.x * d.x));
-    return w * 0.5 * u.g.x + 0.5;
+    return vec2<f32>(x, d.y * (1.0 + k * d.x * d.x));
+}
+
+fn barrel(uv: vec2<f32>, k: f32) -> vec2<f32> {
+    return bend(uv, k) * 0.5 * u.g.x + 0.5;
+}
+
+// The monitor's geometry controls, on centered coordinates (-1..1):
+// trapezoid narrows the top, pincushion bows the sides, tilt rotates.
+fn geometry(w: vec2<f32>) -> vec2<f32> {
+    var v = w;
+    v.x *= 1.0 + u.k.z * 0.05 * v.y;
+    v.x *= 1.0 + u.k.y * 0.04 * v.y * v.y;
+    let a = u.k.x * 0.02;
+    let asp = u.a.x / max(u.a.y, 1.0);
+    let q = vec2<f32>(v.x * asp, v.y);
+    let r = vec2<f32>(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a));
+    return vec2<f32>(r.x / asp, r.y);
 }
 
 fn crt_map(uv: vec2<f32>) -> vec2<f32> {
-    return barrel(uv, u.a.w);
+    return geometry(bend(uv, u.a.w)) * 0.5 * u.g.x + 0.5;
 }
 
 // Whether texture uv `p` lies in one of the menu's color swatches.
@@ -51,6 +74,81 @@ fn hash(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2<f32>(123.34, 456.21));
     q = q + dot(q, q + 45.32);
     return fract(q.x * q.y);
+}
+
+// Smooth value noise and a few octaves of it, for smudges.
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = hash(i);
+    let b = hash(i + vec2<f32>(1.0, 0.0));
+    let c = hash(i + vec2<f32>(0.0, 1.0));
+    let d = hash(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+    return 0.5 * vnoise(p) + 0.3 * vnoise(p * 2.03 + 7.1) + 0.2 * vnoise(p * 4.11 + 3.7);
+}
+
+// Dust on the glass at glass position `tm`: (specks, smudge haze), 0..1.
+// Fixed in place, like real dust, whatever the picture does.
+fn dust(tm: vec2<f32>, res: vec2<f32>) -> vec2<f32> {
+    let px = tm * res / max(u.h.w, 1.0);
+    let cell = floor(px / 9.0);
+    let f = fract(px / 9.0);
+    let h = hash(cell + 17.0);
+    var speck = 0.0;
+    if (h > 0.978) {
+        let c = vec2<f32>(hash(cell + 3.1), hash(cell + 5.7)) * 0.6 + 0.2;
+        let r = 0.06 + 0.12 * hash(cell + 9.3);
+        speck = smoothstep(r, r * 0.25, length(f - c)) * (0.4 + 0.6 * hash(cell + 1.9));
+    }
+    // A few smudges, with the whorls of a fingerprint inside.
+    let blob = smoothstep(0.58, 0.78, fbm(tm * vec2<f32>(3.0, 2.2) + 11.0));
+    let whorl = 0.6 + 0.4 * sin(length(px - vec2<f32>(300.0, 180.0)) * 0.9 + fbm(tm * 9.0) * 12.0);
+    return vec2<f32>(speck, blob * whorl);
+}
+
+// A whole line pulled sideways at `p` by the video signal: the bandwidth
+// smear, the cable's ghost echo, and for a composite color signal, color
+// that bleeds sideways and crawls in dots along color edges.
+fn signal(p: vec2<f32>, col_in: vec3<f32>, res: vec2<f32>, mono: bool) -> vec3<f32> {
+    var col = col_in;
+    let h = max(u.h.w, 1.0);
+    if (u.j.y > 0.0) {
+        // The amplifier can't follow sharp edges: light trails to the right.
+        let s1 = video(p - vec2<f32>(1.5 * h, 0.0), 0.0, res);
+        let s2 = video(p - vec2<f32>(3.5 * h, 0.0), 0.0, res);
+        let s3 = video(p - vec2<f32>(6.5 * h, 0.0), 0.0, res);
+        let lp = col * 0.4 + s1 * 0.3 + s2 * 0.2 + s3 * 0.1;
+        col = mix(col, lp, u.j.y * 0.8);
+    }
+    if (u.j.x > 0.0) {
+        // A reflection in the cable: a faint second copy, a little later.
+        // Soft, since the echo has lost its high frequencies too.
+        let e1 = video(p - vec2<f32>(11.0 * h, 0.0), 0.0, res);
+        let e2 = video(p - vec2<f32>(14.0 * h, 0.0), 0.0, res);
+        col += (e1 + e2) * 0.05 * u.j.x;
+    }
+    if (u.k.w > 0.5 && !mono) {
+        // Composite: brightness keeps its detail, color is blurred sideways.
+        let a = video(p - vec2<f32>(2.5 * h, 0.0), 0.0, res);
+        let b = video(p + vec2<f32>(2.5 * h, 0.0), 0.0, res);
+        let c = video(p - vec2<f32>(5.0 * h, 0.0), 0.0, res);
+        let d = video(p + vec2<f32>(5.0 * h, 0.0), 0.0, res);
+        let blur = (a + b + c + d + col) * 0.2;
+        let y = luma(col);
+        col = max(vec3<f32>(y) + (blur - vec3<f32>(luma(blur))) * 1.1, vec3<f32>(0.0));
+        // Dot crawl: a checkerboard that marches along color edges.
+        let edge = length((a - vec3<f32>(luma(a))) - (b - vec3<f32>(luma(b))));
+        let period = max(u.b.y, 2.0);
+        let ck = floor(p.x / (2.0 * h)) + floor(p.y / period) + u.l.w;
+        let dots = select(-1.0, 1.0, ck - 2.0 * floor(ck * 0.5) < 0.5);
+        col = max(col * (1.0 + edge * 0.35 * dots), vec3<f32>(0.0));
+    }
+    return col;
 }
 
 // 1 inside the rounded-rectangle tube face, 0 outside, anti-aliased edge.
@@ -143,12 +241,16 @@ fn emitted(x: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
     return min(x, max(c, vec3<f32>(0.0)));
 }
 
-// The bezel around the glass, with a faint reflection of the screen's glow.
+// The bezel around the glass, with a faint reflection of the screen's glow,
+// lit by the room.
 fn bezel(uv: vec2<f32>, tm: vec2<f32>, t: vec2<f32>) -> vec3<f32> {
     let tc = clamp(t, vec2<f32>(0.0), vec2<f32>(1.0));
     let out_d = length(max(abs(tm - 0.5) - 0.5, vec2<f32>(0.0)));
     let refl = sqrt(luma(textureSampleLevel(bloom_tex, samp, tc, 0.0).rgb)) * u.b.w;
-    var b = vec3<f32>(0.03, 0.03, 0.034) * (0.6 + 0.4 * (1.0 - uv.y));
+    let shade = 0.6 + 0.4 * (1.0 - uv.y);
+    var b = vec3<f32>(0.03, 0.03, 0.034) * shade;
+    // Room light on the plastic: brighter toward the top, where it faces up.
+    b += sqrt(u.m.rgb) * u.j.w * 0.22 * shade;
     b += u.e.rgb * refl * 0.35 * exp(-out_d * 40.0);
     // Defined in sRGB; returned in the gamma-2 space the details use.
     return sqrt(srgb_to_linear(b));
@@ -186,9 +288,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         dg = smoothstep(0.0, 0.05, u.g.w) * exp(-u.g.w * 2.4);
     }
     var t = crt_map(in.uv);
-    // High-voltage sag: a bright picture grows a little.
+    // High-voltage sag: a bright picture grows a little. A cold tube's
+    // picture starts a little small too, and grows as it warms up.
     let apl = picture_level();
-    t = (t - 0.5) * (1.0 - 0.006 * apl) + 0.5;
+    let cold = 1.0 - u.l.x;
+    t = (t - 0.5) * (1.0 - 0.006 * apl + 0.015 * cold) + 0.5;
+    // Mode switch: the picture blanks, then rolls and tears while the
+    // deflection locks on to the new timing.
+    var sync_on = 1.0;
+    if (u.l.y >= 0.0) {
+        let e = u.l.y - 0.22;
+        if (e < 0.0) {
+            sync_on = 0.0;
+        } else {
+            let k = exp(-e * 6.0);
+            t.y += 0.4 * k * cos(e * 13.0);
+            t.x += 0.035 * exp(-e * 9.0) * sin(t.y * 31.0 + e * 45.0);
+            // Past the top or bottom: the blanking interval rolls through.
+            sync_on = step(0.0, t.y) * step(t.y, 1.0);
+        }
+    }
     if (dg > 0.0) {
         let wob = vec2<f32>(sin(t.y * 23.0 + time * 47.0), sin(t.x * 17.0 + time * 39.0));
         let breathe = 1.0 + 0.02 * dg * sin(u.g.w * TAU * 7.0);
@@ -228,10 +347,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // three misconverged guns for a color tube. The scanline profile follows
     // the picture's luminance.
     let dd = tp * 2.0 - 1.0;
-    let conv = u.c.x;
+    // A cold tube is a little soft and misconverged.
+    let conv = u.c.x + cold * 1.2 * hdpi;
     var col: vec3<f32>;
     if (mono) {
-        col = video(p, conv * 0.45 * dot(dd, dd), res);
+        col = video(p, conv * 0.45 * dot(dd, dd) + cold * 1.2 * hdpi, res);
     } else if (conv > 0.0) {
         let off_r = conv * (vec2<f32>(0.35, 0.10) + vec2<f32>(0.65 * dd.x * abs(dd.x), 0.40 * dd.x * dd.y));
         let off_b = conv * (vec2<f32>(-0.30, -0.15) + vec2<f32>(-0.55 * dd.x * abs(dd.x), -0.35 * dd.y * abs(dd.y)));
@@ -243,18 +363,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         col = video(p, 0.0, res);
     }
+    col = signal(p, col, res, mono);
     col *= beam_profile(p.y, luma(col));
     if (!mono) {
         // Monochrome tubes have one continuous phosphor; only color has a mask.
         col *= mask(p);
     }
-    col *= beam;
+    col *= beam * sync_on;
 
     // Glow: a tight bloom around bright strokes plus wide halation from
     // light bouncing around inside the faceplate.
     let glow = textureSampleLevel(bloom_tex, samp, tp, 0.0).rgb;
     let halo = textureSampleLevel(halo_tex, samp, tp, 0.0).rgb;
-    let gain = u.b.w * select(0.5, 1.0, mono) * beam * min(scale.x, scale.y);
+    let gain = u.b.w * select(0.5, 1.0, mono) * beam * min(scale.x, scale.y) * sync_on;
     col += (glow * 0.25 + halo * 0.05) * gain;
 
     if (mono && !in_swatch(tp)) {
@@ -311,13 +432,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Surface details (flash, grain, glass glare, bezel) are added on top of
-    // the encoded picture; gamma 2 is close enough for them and cheap.
+    // Room light on the faceplate. The phosphor's gray-green body scatters
+    // it back, so black is never black in a lit room, and the curved glass
+    // mirrors the room faintly, more toward the edges.
+    let rl = u.j.w;
+    if (rl > 0.0) {
+        let body = select(vec3<f32>(0.30, 0.30, 0.30), vec3<f32>(0.30, 0.33, 0.31), mono);
+        col += body * u.m.rgb * rl * 0.07;
+        let n = tm * 2.0 - 1.0;
+        let ruv = 0.5 + (in.uv - 0.5) * 0.7 + n * (0.08 + u.g.y * 0.6);
+        let room = textureSampleLevel(room_tex, samp, ruv, 0.0).rgb;
+        col += room * rl * (0.02 + 0.07 * dot(n, n));
+    }
+
+    // Surface details (flash, grain, glass glare, dust, bezel) are added on
+    // top of the encoded picture; gamma 2 is close enough for them and cheap.
     var g = sqrt(col);
     g += tint_g * (u.f.z * beam + u.f.w * 0.25);
     g += (hash(in.pos.xy + fract(time * 7.13) * vec2<f32>(97.0, 61.0)) - 0.5) * u.c.w * 0.5;
     let gl = u.d.y * smoothstep(0.6, 0.0, length((in.uv - vec2<f32>(0.24, 0.16)) * vec2<f32>(1.0, 1.7)));
-    g = clamp(g + vec3<f32>(gl), vec3<f32>(0.0), vec3<f32>(1.0));
+    g += vec3<f32>(gl);
+    if (u.j.z > 0.0) {
+        // Dust is lit from behind by the picture and from the front by the
+        // room; smudges haze the glow around them.
+        let dz = dust(tm, res);
+        let behind = textureSampleLevel(halo_tex, samp, tp, 0.0).rgb + glow * 0.5;
+        let front = sqrt(u.m.rgb) * rl;
+        let back = select(sqrt(behind), sqrt(luma(behind)) * tint_g, mono);
+        let lit = back * 0.9 + front * 0.8 + vec3<f32>(0.05);
+        g += lit * (dz.x * 0.9 + dz.y * 0.22) * u.j.z;
+    }
+    g = clamp(g, vec3<f32>(0.0), vec3<f32>(1.0));
     if (face < 1.0) {
         g = mix(bezel(in.uv, tm, t), g, face);
     }
