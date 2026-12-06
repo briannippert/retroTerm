@@ -30,7 +30,7 @@ kind = "starfield"   # off | starfield | rain | bounce | blank
 minutes = 10         # idle minutes (no keyboard/mouse input) before it starts
 
 [crt]
-phosphor = "green"   # green | amber | white | custom | color
+phosphor = "green"   # green | mint | amber | white | blue-white | custom | color
 enabled = true       # master switch (Ctrl+Shift+E toggles at runtime)
 animate = true       # flicker/noise/hum need continuous redraw; false saves battery
 power_on = true      # power-on / power-off tube animation
@@ -55,7 +55,7 @@ custom_hue = 190     # degrees, for phosphor = "custom"
 custom_saturation = 0.75
 burn_in = 0          # 0..1; how visibly long-static text burns in (0 = off)
 beam_sim = false     # 120 Hz+ displays: draw the picture as a rolling 60 Hz beam scan
-text_mode = "native" # native | vga (16 lines per character) | ega (14) | cga (8): blocky text, one scanline per pixel row
+text_mode = "native" # native | vga (16 lines per character) | ega (14) | cga (8) | apple2 | c64 | pet | dec: blocky text, one scanline per pixel row
 ghosting = 0         # 0..1 faint echo of the picture to the right (a mismatched cable)
 smear = 0            # 0..1 bright strokes trail to the right (video amplifier bandwidth)
 composite = false    # color phosphor: composite signal, with color bleed and dot crawl

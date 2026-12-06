@@ -355,18 +355,25 @@ pub struct ShellConfig {
 #[serde(rename_all = "lowercase")]
 pub enum Phosphor {
     Green,
+    /// P31, the bluer green of Apple's and Commodore's monitors.
+    Mint,
     Amber,
     White,
+    /// The cold tint of early built-in and TV-derived screens.
+    #[serde(rename = "blue-white")]
+    BlueWhite,
     /// Any hue, from `custom_hue` / `custom_saturation`.
     Custom,
     Color,
 }
 
 impl Phosphor {
-    pub const ALL: [Phosphor; 5] = [
+    pub const ALL: [Phosphor; 7] = [
         Phosphor::Green,
+        Phosphor::Mint,
         Phosphor::Amber,
         Phosphor::White,
+        Phosphor::BlueWhite,
         Phosphor::Custom,
         Phosphor::Color,
     ];
@@ -375,8 +382,10 @@ impl Phosphor {
     pub fn rgb(self) -> [f32; 3] {
         match self {
             Phosphor::Green => [0.25, 1.0, 0.40],
+            Phosphor::Mint => [0.30, 1.0, 0.68],
             Phosphor::Amber => [1.0, 0.70, 0.10],
             Phosphor::White => [0.88, 0.93, 1.0],
+            Phosphor::BlueWhite => [0.68, 0.84, 1.0],
             Phosphor::Custom | Phosphor::Color => [1.0, 1.0, 1.0],
         }
     }
@@ -398,8 +407,10 @@ impl Phosphor {
     pub fn name(self) -> &'static str {
         match self {
             Phosphor::Green => "green",
+            Phosphor::Mint => "mint",
             Phosphor::Amber => "amber",
             Phosphor::White => "white",
+            Phosphor::BlueWhite => "blue-white",
             Phosphor::Custom => "custom",
             Phosphor::Color => "color",
         }
@@ -408,8 +419,10 @@ impl Phosphor {
     pub fn label(self) -> &'static str {
         match self {
             Phosphor::Green => "Green",
+            Phosphor::Mint => "Mint green",
             Phosphor::Amber => "Amber",
             Phosphor::White => "White",
+            Phosphor::BlueWhite => "Blue-white",
             Phosphor::Custom => "Custom",
             Phosphor::Color => "Color",
         }
@@ -482,7 +495,7 @@ impl TubeShape {
 /// How finely text is drawn. The old modes draw each glyph with a fixed
 /// number of pixel rows, scaled up blocky, so every scanline is one row of
 /// the character, as on a real text-mode display.
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TextMode {
     /// Smooth text at the window's full resolution.
@@ -494,14 +507,26 @@ pub enum TextMode {
     Ega,
     /// 8 rows per character (CGA).
     Cga,
+    /// The Apple IIe's characters, 8 rows.
+    Apple2,
+    /// The Commodore 64's characters, 8 rows.
+    C64,
+    /// The Commodore PET's characters, 8 rows.
+    Pet,
+    /// The DEC VT220's characters, 10 rows.
+    Dec,
 }
 
 impl TextMode {
-    pub const ALL: [TextMode; 4] = [
+    pub const ALL: [TextMode; 8] = [
         TextMode::Native,
         TextMode::Vga,
         TextMode::Ega,
         TextMode::Cga,
+        TextMode::Apple2,
+        TextMode::C64,
+        TextMode::Pet,
+        TextMode::Dec,
     ];
 
     pub fn name(self) -> &'static str {
@@ -510,6 +535,10 @@ impl TextMode {
             TextMode::Vga => "vga",
             TextMode::Ega => "ega",
             TextMode::Cga => "cga",
+            TextMode::Apple2 => "apple2",
+            TextMode::C64 => "c64",
+            TextMode::Pet => "pet",
+            TextMode::Dec => "dec",
         }
     }
 
@@ -519,6 +548,10 @@ impl TextMode {
             TextMode::Vga => "VGA text (16 lines)",
             TextMode::Ega => "EGA text (14 lines)",
             TextMode::Cga => "CGA text (8 lines)",
+            TextMode::Apple2 => "Apple II (8 lines)",
+            TextMode::C64 => "Commodore 64 (8 lines)",
+            TextMode::Pet => "Commodore PET (8 lines)",
+            TextMode::Dec => "DEC terminal (10 lines)",
         }
     }
 
@@ -528,7 +561,8 @@ impl TextMode {
             TextMode::Native => None,
             TextMode::Vga => Some(16),
             TextMode::Ega => Some(14),
-            TextMode::Cga => Some(8),
+            TextMode::Cga | TextMode::Apple2 | TextMode::C64 | TextMode::Pet => Some(8),
+            TextMode::Dec => Some(10),
         }
     }
 }
@@ -811,9 +845,20 @@ pub enum Preset {
     ColorTv,
     Crisp,
     HeavyRetro,
+    // Named monitors.
+    AppleMonitorII,
+    AppleMonitorIII,
+    Commodore1702,
+    CommodorePet,
+    DecVt100,
+    DecVt220,
+    Ibm5151,
+    Ibm5153,
+    SonyTrinitron,
 }
 
 impl Preset {
+    /// The generic looks; they keep the tube hardware and text mode.
     pub const ALL: [Preset; 6] = [
         Preset::GreenMono,
         Preset::AmberTerminal,
@@ -821,6 +866,21 @@ impl Preset {
         Preset::ColorTv,
         Preset::Crisp,
         Preset::HeavyRetro,
+    ];
+
+    /// Looks of real monitors. These also set the tube's shape, the text
+    /// mode of the machine they came with and, on color tubes, the mask type
+    /// and composite signal.
+    pub const MONITORS: [Preset; 9] = [
+        Preset::AppleMonitorII,
+        Preset::AppleMonitorIII,
+        Preset::Commodore1702,
+        Preset::CommodorePet,
+        Preset::DecVt100,
+        Preset::DecVt220,
+        Preset::Ibm5151,
+        Preset::Ibm5153,
+        Preset::SonyTrinitron,
     ];
 
     pub fn label(self) -> &'static str {
@@ -831,6 +891,15 @@ impl Preset {
             Preset::ColorTv => "Color TV",
             Preset::Crisp => "Crisp",
             Preset::HeavyRetro => "Heavy retro",
+            Preset::AppleMonitorII => "Apple Monitor II",
+            Preset::AppleMonitorIII => "Apple Monitor III",
+            Preset::Commodore1702 => "Commodore 1702",
+            Preset::CommodorePet => "Commodore PET 2001",
+            Preset::DecVt100 => "DEC VT100",
+            Preset::DecVt220 => "DEC VT220 (amber)",
+            Preset::Ibm5151 => "IBM 5151",
+            Preset::Ibm5153 => "IBM 5153",
+            Preset::SonyTrinitron => "Sony Trinitron",
         }
     }
 
@@ -896,6 +965,150 @@ impl Preset {
                 c.smear = 0.35;
                 c.dust = 0.4;
             }
+            // 12" green screen on a composite cable: a little soft.
+            Preset::AppleMonitorII => {
+                c.phosphor = Phosphor::Mint;
+                c.text_mode = TextMode::Apple2;
+                c.tube_shape = TubeShape::Spherical;
+                c.curvature = 0.045;
+                c.scanlines = 0.65;
+                c.bloom = 0.6;
+                c.persistence = 0.08;
+                c.chromatic = 1.6;
+                c.smear = 0.3;
+                c.noise = 0.03;
+            }
+            // Known for a phosphor so slow that moving text left trails.
+            Preset::AppleMonitorIII => {
+                c.phosphor = Phosphor::Mint;
+                c.text_mode = TextMode::Apple2;
+                c.tube_shape = TubeShape::Spherical;
+                c.curvature = 0.05;
+                c.scanlines = 0.5;
+                c.bloom = 0.75;
+                c.persistence = 0.25;
+                c.chromatic = 2.2;
+                c.vignette = 0.45;
+                c.flicker = 0.01;
+                c.smear = 0.45;
+                c.glass = 0.02;
+                c.brightness = 1.05;
+            }
+            // Coarse slot mask, fed through the front composite jack.
+            Preset::Commodore1702 => {
+                c.phosphor = Phosphor::Color;
+                c.text_mode = TextMode::C64;
+                c.tube_shape = TubeShape::Spherical;
+                c.mask_type = MaskType::Slot;
+                c.composite = true;
+                c.curvature = 0.055;
+                c.scanlines = 0.6;
+                c.mask = 0.4;
+                c.bloom = 0.5;
+                c.persistence = 0.04;
+                c.chromatic = 1.6;
+                c.smear = 0.2;
+                c.brightness = 1.3;
+            }
+            // The first PET's small built-in blue-white screen.
+            Preset::CommodorePet => {
+                c.phosphor = Phosphor::BlueWhite;
+                c.text_mode = TextMode::Pet;
+                c.tube_shape = TubeShape::Spherical;
+                c.curvature = 0.07;
+                c.scanlines = 0.6;
+                c.bloom = 0.7;
+                c.persistence = 0.04;
+                c.chromatic = 1.8;
+                c.vignette = 0.45;
+                c.flicker = 0.03;
+                c.smear = 0.1;
+            }
+            // White P4 phosphor.
+            Preset::DecVt100 => {
+                c.phosphor = Phosphor::White;
+                c.text_mode = TextMode::Dec;
+                c.tube_shape = TubeShape::Spherical;
+                c.curvature = 0.05;
+                c.scanlines = 0.5;
+                c.bloom = 0.5;
+                c.persistence = 0.04;
+                c.chromatic = 1.4;
+                c.smear = 0.1;
+                c.noise = 0.02;
+                c.hum_bar = 0.03;
+            }
+            // The VR201 monitor with the amber tube: sharper and flatter.
+            Preset::DecVt220 => {
+                c.phosphor = Phosphor::Amber;
+                c.text_mode = TextMode::Dec;
+                c.tube_shape = TubeShape::Spherical;
+                c.curvature = 0.025;
+                c.scanlines = 0.35;
+                c.bloom = 0.45;
+                c.persistence = 0.08;
+                c.chromatic = 0.8;
+                c.vignette = 0.25;
+                c.flicker = 0.015;
+                c.noise = 0.015;
+                c.hum_bar = 0.02;
+                c.glass = 0.03;
+            }
+            // Long-persistence P39 phosphor hides the 50 Hz refresh; direct
+            // digital drive keeps text sharp.
+            Preset::Ibm5151 => {
+                c.phosphor = Phosphor::Green;
+                c.text_mode = TextMode::Ega;
+                c.tube_shape = TubeShape::Spherical;
+                c.curvature = 0.035;
+                c.scanlines = 0.3;
+                c.bloom = 0.4;
+                c.persistence = 0.2;
+                c.chromatic = 0.6;
+                c.vignette = 0.25;
+                c.flicker = 0.005;
+                c.noise = 0.01;
+                c.hum_bar = 0.02;
+                c.glass = 0.02;
+            }
+            // CGA's digital RGB on a fine shadow mask: no composite artifacts.
+            Preset::Ibm5153 => {
+                c.phosphor = Phosphor::Color;
+                c.text_mode = TextMode::Cga;
+                c.tube_shape = TubeShape::Spherical;
+                c.mask_type = MaskType::Shadow;
+                c.composite = false;
+                c.curvature = 0.045;
+                c.scanlines = 0.55;
+                c.mask = 0.3;
+                c.bloom = 0.4;
+                c.persistence = 0.03;
+                c.chromatic = 1.0;
+                c.vignette = 0.3;
+                c.noise = 0.015;
+                c.hum_bar = 0.02;
+                c.brightness = 1.25;
+            }
+            // Aperture grille on glass that's flat from top to bottom.
+            Preset::SonyTrinitron => {
+                c.phosphor = Phosphor::Color;
+                c.text_mode = TextMode::Vga;
+                c.tube_shape = TubeShape::Cylindrical;
+                c.mask_type = MaskType::Grille;
+                c.composite = false;
+                c.curvature = 0.02;
+                c.scanlines = 0.4;
+                c.mask = 0.3;
+                c.bloom = 0.35;
+                c.persistence = 0.02;
+                c.chromatic = 0.4;
+                c.vignette = 0.15;
+                c.flicker = 0.01;
+                c.noise = 0.01;
+                c.hum_bar = 0.0;
+                c.glass = 0.06;
+                c.brightness = 1.35;
+            }
         }
         c.phosphor = if self == Preset::Crisp {
             base.phosphor
@@ -905,9 +1118,15 @@ impl Preset {
         c
     }
 
-    /// Whether `c` currently looks exactly like this preset.
+    /// Whether `c` currently looks exactly like this preset, on the same
+    /// tube hardware and text mode if the preset sets them.
     pub fn matches(self, c: &CrtConfig) -> bool {
-        same_look(&self.apply(c), c)
+        let want = self.apply(c);
+        same_look(&want, c)
+            && want.mask_type == c.mask_type
+            && want.tube_shape == c.tube_shape
+            && want.composite == c.composite
+            && want.text_mode == c.text_mode
     }
 }
 
@@ -1265,6 +1484,69 @@ mod tests {
             for k in Param::ALL {
                 assert_eq!(k.quantize(k.get(&c)), k.get(&c), "{p:?} {k:?}");
             }
+        }
+    }
+
+    #[test]
+    fn monitors_set_the_tube_and_keep_the_rest() {
+        let base = CrtConfig {
+            animate: false,
+            custom_hue: 33.0,
+            custom_saturation: 0.4,
+            room_light: 0.3,
+            tilt: 0.2,
+            // Every monitor must replace what an earlier one left behind.
+            tube_shape: TubeShape::Cylindrical,
+            composite: true,
+            ..CrtConfig::default()
+        };
+        for p in Preset::MONITORS {
+            let c = p.apply(&base);
+            let matching: Vec<Preset> = Preset::ALL
+                .into_iter()
+                .chain(Preset::MONITORS)
+                .filter(|q| q.matches(&c))
+                .collect();
+            assert_eq!(matching, [p]);
+            for k in Param::ALL {
+                assert_eq!(k.quantize(k.get(&c)), k.get(&c), "{p:?} {k:?}");
+            }
+            assert_ne!(c.phosphor, Phosphor::Custom, "{p:?}");
+            assert_ne!(c.text_mode, TextMode::Native, "{p:?}");
+            let native = CrtConfig {
+                text_mode: TextMode::Native,
+                ..c.clone()
+            };
+            assert!(!p.matches(&native), "{p:?}");
+            assert_eq!((c.animate, c.room_light, c.tilt), (false, 0.3, 0.2));
+            assert_eq!((c.custom_hue, c.custom_saturation), (33.0, 0.4));
+            let flat = p == Preset::SonyTrinitron;
+            assert_eq!(c.tube_shape == TubeShape::Cylindrical, flat, "{p:?}");
+        }
+        let mut c = Preset::Commodore1702.apply(&base);
+        assert_eq!((c.mask_type, c.composite), (MaskType::Slot, true));
+        c.mask_type = MaskType::Shadow;
+        assert!(!Preset::Commodore1702.matches(&c));
+        let mut c = Preset::SonyTrinitron.apply(&base);
+        assert!(!c.composite);
+        c.tube_shape = TubeShape::Spherical;
+        assert!(!Preset::SonyTrinitron.matches(&c));
+    }
+
+    #[test]
+    fn phosphor_and_text_mode_names_round_trip() {
+        let c = Config::parse("[crt]\nphosphor = \"blue-white\"\n").unwrap();
+        assert_eq!(c.crt.phosphor, Phosphor::BlueWhite);
+        let text = update_config_text("", &Persisted::from_config(&c), None).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().crt, c.crt);
+        for p in Phosphor::ALL {
+            assert_eq!(Phosphor::from_name(p.name()), Some(p));
+            let c = Config::parse(&format!("[crt]\nphosphor = \"{}\"\n", p.name())).unwrap();
+            assert_eq!(c.crt.phosphor, p);
+        }
+        for m in TextMode::ALL {
+            let c = Config::parse(&format!("[crt]\ntext_mode = \"{}\"\n", m.name())).unwrap();
+            assert_eq!(c.crt.text_mode, m);
         }
     }
 

@@ -12,6 +12,7 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 cpal = "0.18.2"
 dirs = "7.0.0"
 env_logger = "0.11.12"
+font8x8 = "0.3.1"
 log = "0.4.35"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 png = "0.18.1"

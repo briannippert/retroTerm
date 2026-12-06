@@ -5,6 +5,10 @@ use std::path::Path;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use anyhow::{Context, Result};
+use font8x8::UnicodeFonts;
+
+use super::charsets::{self, RomGlyph};
+use crate::config::TextMode;
 
 pub const ATLAS_SIZE: u32 = 2048;
 /// Horizontal shift per pixel of height for synthesized italics.
@@ -50,12 +54,12 @@ pub struct FontRaster {
     pub cell_w: f32,
     pub cell_h: f32,
     ascent: f32,
-    /// Keyed by (char, style, pixel size, text-mode rows) so several text
+    /// Keyed by (char, style, pixel size, text mode) so several text
     /// sizes and modes share one atlas.
-    cache: HashMap<(char, Style, u16, u8), Option<Glyph>>,
-    /// Text mode: terminal glyphs are drawn with this many pixel rows and
-    /// scaled up blocky. None draws them at full resolution.
-    text_rows: Option<u32>,
+    cache: HashMap<(char, Style, u16, TextMode), Option<Glyph>>,
+    /// How terminal glyphs are drawn: at full resolution, or with a fixed
+    /// number of pixel rows scaled up blocky.
+    text_mode: TextMode,
     pub pixels: Vec<u8>,
     pub dirty: bool,
     shelf_x: u32,
@@ -89,7 +93,7 @@ impl FontRaster {
             cell_h: 0.0,
             ascent: 0.0,
             cache: HashMap::new(),
-            text_rows: None,
+            text_mode: TextMode::Native,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize],
             dirty: true,
             shelf_x: 0,
@@ -132,14 +136,13 @@ impl FontRaster {
         self.dirty = true;
     }
 
-    pub fn text_rows(&self) -> Option<u32> {
-        self.text_rows
+    pub fn text_mode(&self) -> TextMode {
+        self.text_mode
     }
 
-    /// Switch text mode (pixel rows per character, or None for native).
-    pub fn set_text_rows(&mut self, rows: Option<u32>) {
-        if rows != self.text_rows {
-            self.text_rows = rows;
+    pub fn set_text_mode(&mut self, mode: TextMode) {
+        if mode != self.text_mode {
+            self.text_mode = mode;
             self.clear();
         }
     }
@@ -147,22 +150,22 @@ impl FontRaster {
     /// Look up (rasterizing on first use) the glyph for `c` at the
     /// terminal's text size, in the current text mode. `None` = blank.
     pub fn glyph(&mut self, c: char, style: Style) -> Option<Glyph> {
-        self.cached(c, style, self.px, self.text_rows)
+        self.cached(c, style, self.px, self.text_mode)
     }
 
     /// Like [`glyph`](Self::glyph) but at an arbitrary pixel size and always
     /// at full resolution (for the menu).
     pub fn glyph_px(&mut self, c: char, style: Style, px: f32) -> Option<Glyph> {
-        self.cached(c, style, px, None)
+        self.cached(c, style, px, TextMode::Native)
     }
 
-    fn cached(&mut self, c: char, style: Style, px: f32, rows: Option<u32>) -> Option<Glyph> {
-        let key = (c, style, px.round() as u16, rows.unwrap_or(0) as u8);
+    fn cached(&mut self, c: char, style: Style, px: f32, mode: TextMode) -> Option<Glyph> {
+        let key = (c, style, px.round() as u16, mode);
         if let Some(g) = self.cache.get(&key) {
             return *g;
         }
-        let raster = |r: &mut Self| match rows {
-            Some(n) => r.rasterize_text_mode(c, style, px, n),
+        let raster = |r: &mut Self| match mode.rows() {
+            Some(n) => r.rasterize_text_mode(c, style, px, mode, n),
             None => r.rasterize(c, style, px),
         };
         let g = match raster(self) {
@@ -197,6 +200,7 @@ impl FontRaster {
         c: char,
         style: Style,
         px: f32,
+        mode: TextMode,
         rows: u32,
     ) -> Result<Option<Glyph>, ()> {
         if c == ' ' || c == '\0' {
@@ -207,6 +211,12 @@ impl FontRaster {
         // Block and braille characters are crisp already.
         if builtin_glyph(c, 1, 1).is_some() {
             return self.rasterize(c, style, px);
+        }
+        // Eight or ten rows are too few for a shrunken outline font: use
+        // characters drawn for them. These machines showed bold as brighter,
+        // not thicker, and the grid already brightens it.
+        if let Some(g) = rom_glyph(mode, c) {
+            return self.cell_glyph(&upscale_rom(&g, cw, ch), cw, ch);
         }
         let low_px = px * rows as f32 / cell_h;
         let (lcw, _, lasc) = self.metrics(low_px);
@@ -240,9 +250,13 @@ impl FontRaster {
         if !low.iter().any(|&p| p) {
             return Ok(None);
         }
-        let buf = upscale(&low, lw, lh, cw, ch);
+        self.cell_glyph(&upscale(&low, lw, lh, cw, ch), cw, ch)
+    }
+
+    /// Store a bitmap that covers a whole `cw`x`ch` cell.
+    fn cell_glyph(&mut self, buf: &[u8], cw: u32, ch: u32) -> Result<Option<Glyph>, ()> {
         let (ax, ay) = self.alloc(cw, ch)?;
-        self.blit(ax, ay, &buf, cw, ch);
+        self.blit(ax, ay, buf, cw, ch);
         Ok(Some(Glyph {
             uv: [ax as f32, ay as f32, (ax + cw) as f32, (ay + ch) as f32],
             offset: [0.0, 0.0],
@@ -259,13 +273,7 @@ impl FontRaster {
         let (cell_w, cell_h, ascent) = self.metrics(px);
         let (cw, ch) = (cell_w as u32, cell_h as u32);
         if let Some(buf) = builtin_glyph(c, cw, ch) {
-            let (ax, ay) = self.alloc(cw, ch)?;
-            self.blit(ax, ay, &buf, cw, ch);
-            return Ok(Some(Glyph {
-                uv: [ax as f32, ay as f32, (ax + cw) as f32, (ay + ch) as f32],
-                offset: [0.0, 0.0],
-                size: [cw as f32, ch as f32],
-            }));
+            return self.cell_glyph(&buf, cw, ch);
         }
 
         let font = if let Some(f) = self.font_for(c) {
@@ -360,6 +368,191 @@ impl FontRaster {
         self.shelf_h = self.shelf_h.max(h);
         Ok(pos)
     }
+}
+
+/// Symbols modern command-line tools print that the 8x8 set lacks, drawn in
+/// the same style. Leftmost pixel in the highest bit, as they read here.
+#[rustfmt::skip]
+const ROM_SYMBOLS: [(char, [u8; 8]); 12] = [
+    ('•', [
+        0b00000000,
+        0b00000000,
+        0b00011000,
+        0b00111100,
+        0b00111100,
+        0b00011000,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('●', [
+        0b00000000,
+        0b00111100,
+        0b01111110,
+        0b01111110,
+        0b01111110,
+        0b00111100,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('○', [
+        0b00000000,
+        0b00111100,
+        0b01100110,
+        0b01100110,
+        0b01100110,
+        0b00111100,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('…', [
+        0b00000000,
+        0b00000000,
+        0b00000000,
+        0b00000000,
+        0b00000000,
+        0b11011011,
+        0b11011011,
+        0b00000000,
+    ]),
+    ('←', [
+        0b00000000,
+        0b00100000,
+        0b01100000,
+        0b11111110,
+        0b01100000,
+        0b00100000,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('→', [
+        0b00000000,
+        0b00001000,
+        0b00001100,
+        0b11111110,
+        0b00001100,
+        0b00001000,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('↑', [
+        0b00011000,
+        0b00111100,
+        0b01111110,
+        0b00011000,
+        0b00011000,
+        0b00011000,
+        0b00011000,
+        0b00000000,
+    ]),
+    ('↓', [
+        0b00011000,
+        0b00011000,
+        0b00011000,
+        0b00011000,
+        0b01111110,
+        0b00111100,
+        0b00011000,
+        0b00000000,
+    ]),
+    ('✓', [
+        0b00000000,
+        0b00000011,
+        0b00000110,
+        0b11001100,
+        0b01111000,
+        0b00110000,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('✗', [
+        0b00000000,
+        0b11000110,
+        0b01101100,
+        0b00111000,
+        0b01101100,
+        0b11000110,
+        0b00000000,
+        0b00000000,
+    ]),
+    ('❯', [
+        0b01100000,
+        0b00110000,
+        0b00011000,
+        0b00001100,
+        0b00011000,
+        0b00110000,
+        0b01100000,
+        0b00000000,
+    ]),
+    ('▶', [
+        0b01000000,
+        0b01110000,
+        0b01111100,
+        0b01111111,
+        0b01111100,
+        0b01110000,
+        0b01000000,
+        0b00000000,
+    ]),
+];
+
+/// `c` as `mode`'s character ROM drew it. Characters the machine's own set
+/// lacks come from a PC-style 8x8 set (Latin-1, Greek, box drawing, shades)
+/// and [`ROM_SYMBOLS`]; None if those lack it too, or for modes that draw
+/// the user's font. Typographic dashes and quotes use their ASCII shapes.
+fn rom_glyph(mode: TextMode, c: char) -> Option<RomGlyph> {
+    let c = match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201C}' | '\u{201D}' => '"',
+        '✔' => '✓',
+        '✘' | '✖' => '✗',
+        c => c,
+    };
+    let own = match mode {
+        TextMode::Native | TextMode::Vga | TextMode::Ega => return None,
+        TextMode::Cga => None,
+        TextMode::Apple2 => charsets::apple2(c),
+        TextMode::C64 => charsets::c64(c),
+        TextMode::Pet => charsets::pet(c),
+        TextMode::Dec => charsets::dec(c),
+    };
+    own.or_else(|| {
+        let symbol = ROM_SYMBOLS.iter().find(|(s, _)| *s == c);
+        let bits = symbol.map(|&(_, bits)| bits).or_else(|| {
+            font8x8::BASIC_FONTS
+                .get(c)
+                .or_else(|| font8x8::LATIN_FONTS.get(c))
+                .or_else(|| font8x8::BOX_FONTS.get(c))
+                .or_else(|| font8x8::BLOCK_FONTS.get(c))
+                .or_else(|| font8x8::GREEK_FONTS.get(c))
+                // font8x8 has the leftmost pixel in the lowest bit.
+                .map(|bits| bits.map(u8::reverse_bits))
+        })?;
+        Some(RomGlyph::new8(8, bits))
+    })
+    .filter(|g| g.rows.iter().any(|&r| r != 0))
+}
+
+/// Scale a ROM character to `w`x`h` coverage. Rows stay hard-edged, like
+/// scanlines. Columns are area-averaged, so strokes keep an even weight in
+/// cells that aren't a multiple of the character's width.
+fn upscale_rom(g: &RomGlyph, w: u32, h: u32) -> Vec<u8> {
+    let n = g.width;
+    let mut out = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        let row = g.rows[(y * g.height / h) as usize];
+        for x in 0..w {
+            // In units of 1/w source pixels, output pixel x spans n of them.
+            let (x0, x1) = (x * n, x * n + n);
+            let lit: u32 = (0..n)
+                .filter(|i| row >> (n - 1 - i) & 1 == 1)
+                .map(|i| x1.min((i + 1) * w).saturating_sub(x0.max(i * w)))
+                .sum();
+            out[(y * w + x) as usize] = (lit * 255 / n) as u8;
+        }
+    }
+    out
 }
 
 /// Nearest-neighbor scale of an on/off `lw`x`lh` bitmap to `w`x`h` coverage.
@@ -495,6 +688,49 @@ mod tests {
         assert_eq!(out[2], 0);
         assert_eq!(out[5 * 4 + 3], 255);
         assert_eq!(out[5 * 4], 0);
+    }
+
+    #[test]
+    fn rom_characters_cover_ascii_and_are_distinct() {
+        let modes = TextMode::ALL
+            .into_iter()
+            .filter(|m| m.rows().is_some_and(|r| r <= 10));
+        for mode in modes {
+            let mut seen = HashMap::new();
+            for c in '!'..='~' {
+                let g = rom_glyph(mode, c).unwrap_or_else(|| panic!("{mode:?} {c:?} missing"));
+                if let Some(other) = seen.insert(g, c) {
+                    panic!("{mode:?}: {c:?} looks like {other:?}");
+                }
+                assert!(g.rows.iter().all(|r| r >> g.width == 0), "{mode:?} {c:?}");
+            }
+            // The machine's own characters have the mode's number of rows.
+            assert_eq!(Some(rom_glyph(mode, 'A').unwrap().height), mode.rows());
+            assert_eq!(rom_glyph(mode, '—'), rom_glyph(mode, '-'));
+            assert!(rom_glyph(mode, 'é').is_some() && rom_glyph(mode, '│').is_some());
+            // Not mirrored: the arrow's head is on the right.
+            assert_eq!(rom_glyph(mode, '→').unwrap().rows[1], 0b0000_1000);
+            // Not in any set: left to the outline font.
+            assert!(rom_glyph(mode, '漢').is_none());
+        }
+        assert!(rom_glyph(TextMode::Vga, 'A').is_none());
+    }
+
+    #[test]
+    fn rom_upscale_keeps_stroke_weight_and_direction() {
+        // The leftmost and rightmost columns, in a cell 12 wide: each source
+        // column covers 1.5 px wherever it falls.
+        for (bits, full, half) in [(0x80, 0, 1), (0x01, 11, 10)] {
+            let out = upscale_rom(&RomGlyph::new8(8, [bits; 8]), 12, 16);
+            assert_eq!(out[full], 255);
+            assert_eq!(out[half], 127);
+            assert_eq!(out[..12].iter().filter(|&&v| v > 0).count(), 2);
+        }
+        // A lit top row fills exactly the top eighth, edge to edge.
+        let top = RomGlyph::new8(8, [0xFF, 0, 0, 0, 0, 0, 0, 0]);
+        let out = upscale_rom(&top, 13, 16);
+        assert!(out[..26].iter().all(|&v| v == 255));
+        assert!(out[26..].iter().all(|&v| v == 0));
     }
 
     #[test]
