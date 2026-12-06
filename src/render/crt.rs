@@ -5,6 +5,10 @@ use bytemuck::{Pod, Zeroable};
 
 use super::{SCENE_FORMAT, sampler_entry, texture_entry, uniform_entry};
 
+/// Menu swatches shown in true color at once: one per phosphor. Must match
+/// the array and loop in shaders/crt.wgsl.
+pub const MAX_SWATCHES: usize = 7;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct CrtUniforms {
@@ -21,8 +25,8 @@ pub struct CrtUniforms {
     pub k: [f32; 4],
     pub l: [f32; 4],
     pub m: [f32; 4],
-    /// Up to four rects (texture uv x0,y0,x1,y1) shown without mono tint.
-    pub swatch: [[f32; 4]; 4],
+    /// Rects (texture uv x0,y0,x1,y1) shown without mono tint.
+    pub swatch: [[f32; 4]; MAX_SWATCHES],
 }
 
 /// Phosphor decay for the persistence pass.

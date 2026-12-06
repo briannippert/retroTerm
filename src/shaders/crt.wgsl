@@ -14,7 +14,7 @@ struct Crt {
     k: vec4<f32>, // monitor controls: tilt, pincushion, trapezoid (-1..1); composite (0/1)
     l: vec4<f32>, // warm-up (0 cold .. 1 warm), secs since a mode switch (<0 none), unused, frame number
     m: vec4<f32>, // room's average color (linear rgb), unused
-    swatch: array<vec4<f32>, 4>, // uv rects that keep their true color
+    swatch: array<vec4<f32>, 7>, // MAX_SWATCHES in src/render/crt.rs: uv rects that keep their true color
 };
 
 @group(0) @binding(0) var screen_tex: texture_2d<f32>;
@@ -63,7 +63,7 @@ fn crt_map(uv: vec2<f32>) -> vec2<f32> {
 // Whether texture uv `p` lies in one of the menu's color swatches.
 fn in_swatch(p: vec2<f32>) -> bool {
     var hit = false;
-    for (var k = 0; k < 4; k++) {
+    for (var k = 0; k < 7; k++) {
         let r = u.swatch[k];
         hit = hit || (p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w);
     }

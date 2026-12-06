@@ -61,7 +61,7 @@
 
   /* ---------- nav ---------- */
   nav {
-    position: sticky; top: 0; z-index: 50;
+    position: sticky; top: 0; z-index: 102;
     background: color-mix(in srgb, var(--bg) 88%, transparent);
     backdrop-filter: blur(6px);
     border-bottom: 1px solid var(--line);
@@ -168,6 +168,8 @@
   .card:hover { border-color: var(--ph-dim); box-shadow: 0 0 20px rgba(0,0,0,.4), 0 0 0 1px var(--ph-dim) inset; }
   .card p { margin: 0; font-size: 14.5px; color: var(--text); opacity: .88; }
 
+  /* Above the page's scanline overlay, so the photos show only their own. */
+  #compare figure img { aspect-ratio: 4 / 3; object-fit: contain; background: #000; position: relative; z-index: 101; }
   .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
   @media (max-width: 800px) { .shots { grid-template-columns: 1fr; } }
   figure { margin: 0; }
@@ -216,6 +218,7 @@
     <a class="brand" href="#top"><img src="favicon.png" alt="">retroTerm</a>
     <ul>
       <li><a href="#features">Features</a></li>
+      <li><a href="#compare">Compare</a></li>
       <li><a href="#screenshots">Screenshots</a></li>
       <li><a href="#download">Download</a></li>
       <li><a href="#keys">Hotkeys</a></li>
@@ -257,12 +260,12 @@
     <div class="grid">
       <div class="card"><h3>The full tube</h3><p>All in linear light: scanlines that swell with brightness, aperture-grille, slot or shadow masks on color tubes, misconvergence, glow plus halation, a hum bar rolling at the mains beat, sync jitter and a glass reflection.</p></div>
       <div class="card"><h3>Real phosphors</h3><p>Afterglow follows each phosphor's own decay curve: amber has a long tail, and on a color tube blue fades first. On 120 Hz+ displays, beam simulation draws a rolling 60 Hz scan.</p></div>
-      <div class="card"><h3>Phosphors</h3><p>Green, amber, paper white, full color, or a custom phosphor in any hue you like. <kbd>Ctrl+Shift+P</kbd> cycles through them.</p></div>
-      <div class="card"><h3>Live tuning</h3><p>Right-click for a cascading menu of live sliders for every effect, built-in presets, and up to nine of your own named looks.</p></div>
+      <div class="card"><h3>Phosphors</h3><p>Green, mint, amber, paper white, blue-white, full color, or a custom phosphor in any hue you like. <kbd>Ctrl+Shift+P</kbd> cycles through them.</p></div>
+      <div class="card"><h3>Live tuning</h3><p>Right-click for a cascading menu of live sliders for every effect, built-in presets, real monitors like the Commodore 1702 and IBM 5151, and up to nine of your own named looks.</p></div>
       <div class="card"><h3>Degauss</h3><p><kbd>Ctrl+Shift+D</kbd> shakes the picture, swirls rainbow blotches across it, and plays the matching “bwong”.</p></div>
       <div class="card"><h3>Your room in the glass</h3><p>Room light grays the blacks and lights the bezel, and the curved glass reflects the room, optionally from your webcam as a tiny blurred view. Add dust and smudges if you like.</p></div>
       <div class="card"><h3>A set that's alive</h3><p>The tube warms up after power-on, a relay clunks and the picture rolls into sync on mode changes, and the flyback whine works harder on a bright screen.</p></div>
-      <div class="card"><h3>Knobs and cables</h3><p>Tilt, pincushion and trapezoid controls; cable ghosting and amplifier smear; composite color bleed with dot crawl; and VGA, EGA or CGA text modes with one scanline per pixel row.</p></div>
+      <div class="card"><h3>Knobs and cables</h3><p>Tilt, pincushion and trapezoid controls; cable ghosting and amplifier smear; composite color bleed with dot crawl; and VGA, EGA, CGA, Apple II, Commodore 64, PET and DEC text modes with one scanline per pixel row.</p></div>
       <div class="card"><h3>Burn-in</h3><p>Optional. Text that stays put for minutes slowly burns into the phosphor and heals over about half an hour.</p></div>
       <div class="card"><h3>Synthesized sound</h3><p>Relay thunk and mains hum at power-on, a zap at power-off, a PC-speaker bell, optional key clicks and an optional flyback whine. No audio files; it's all generated in code.</p></div>
       <div class="card"><h3>Screen savers</h3><p>A starfield, character rain, a bouncing logo or a blank tube, all drawn as text inside the CRT.</p></div>
@@ -271,6 +274,23 @@
       <div class="card"><h3>Mouse that fits the curve</h3><p>Selection follows the screen curvature, so you select what you see. Mouse-aware apps get SGR and legacy reporting.</p></div>
       <div class="card"><h3>Remembers you</h3><p>On quit it writes back whatever you changed, keeps the comments in your config, and starts the next launch where you left off.</p></div>
       <div class="card"><h3>VGA by default</h3><p>Uses the IBM VGA 8×16 font if it's installed. Otherwise it falls back to DejaVu Sans Mono, Menlo or Consolas.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="compare">
+  <div class="wrap">
+    <h2>Next to the real thing</h2>
+    <p class="lead">Photos of real monitors on the left, and retroTerm showing the same text on the right, using the looks in <b>Presets → Monitors</b>. The looks are tuned by eye. Cameras, exposure and room light change how a tube photographs, and letters on 40-column machines were wider than a terminal's.</p>
+    <div class="shots">
+      <figure><a href="compare/apple-iie-photo.webp"><img src="compare/apple-iie-photo.webp" alt="Photo of an Apple IIe showing the ProDOS User's Disk menu" loading="lazy" width="1200" height="900"></a><figcaption>Apple IIe on a Monitor II. <a href="https://commons.wikimedia.org/wiki/File:Apple_IIe_running_ProDOS.jpg">Photo</a> by Felix Winkelnkemper, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, cropped</figcaption></figure>
+      <figure><a href="compare/apple-iie-retroterm.webp"><img src="compare/apple-iie-retroterm.webp" alt="retroTerm with the Apple Monitor II preset showing the same text" loading="lazy" width="1099" height="846"></a><figcaption>retroTerm, Apple Monitor II preset.</figcaption></figure>
+      <figure><a href="compare/pet-photo.webp"><img src="compare/pet-photo.webp" alt="Photo of a Commodore PET after a tape load error" loading="lazy" width="1200" height="900"></a><figcaption>Commodore PET. <a href="https://commons.wikimedia.org/wiki/File:Commodore_Basic_screenshot.jpg">Photo</a> by Sven, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>, resized</figcaption></figure>
+      <figure><a href="compare/pet-retroterm.webp"><img src="compare/pet-retroterm.webp" alt="retroTerm with the Commodore PET 2001 preset showing the same text" loading="lazy" width="916" height="706"></a><figcaption>retroTerm, Commodore PET 2001 preset. This PET has the later green screen, so the phosphor is switched from the preset's blue-white to mint.</figcaption></figure>
+      <figure><a href="compare/vt100-photo.webp"><img src="compare/vt100-photo.webp" alt="Photo of a DEC VT100 terminal showing an RT-11 directory listing" loading="lazy" width="1200" height="901"></a><figcaption>DEC VT100. <a href="https://commons.wikimedia.org/wiki/File:DEC_VT100_terminal.jpg">Photo</a> by Jason Scott, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>, cropped</figcaption></figure>
+      <figure><a href="compare/vt100-retroterm.webp"><img src="compare/vt100-retroterm.webp" alt="retroTerm with the DEC VT100 preset showing the same text" loading="lazy" width="1200" height="737"></a><figcaption>retroTerm, DEC VT100 preset. The lettering is the later VT220's.</figcaption></figure>
+      <figure><a href="compare/ibm-5151-photo.webp"><img src="compare/ibm-5151-photo.webp" alt="Photo of an IBM PC with a 5151 monitor showing Norton System Information" loading="lazy" width="388" height="291"></a><figcaption>IBM PC on a 5151. <a href="https://commons.wikimedia.org/wiki/File:IBM_PC_5150.jpg">Photo</a> by Boffy b, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>, cropped</figcaption></figure>
+      <figure><a href="compare/ibm-5151-retroterm.webp"><img src="compare/ibm-5151-retroterm.webp" alt="retroTerm with the IBM 5151 preset showing the same text" loading="lazy" width="1200" height="768"></a><figcaption>retroTerm, IBM 5151 preset.</figcaption></figure>
     </div>
   </div>
 </section>

@@ -28,7 +28,7 @@ use crate::input::{self, Mods, encode_key, encode_mouse, encode_paste, mouse_btn
 use crate::menu::{self, Action, Click, Menu, MenuContext, Metrics, Toast, UpdateStatus};
 use crate::prompt::NamePrompt;
 use crate::render::atlas::FontRaster;
-use crate::render::crt::{CrtUniforms, PersistUniforms};
+use crate::render::crt::{CrtUniforms, MAX_SWATCHES, PersistUniforms};
 use crate::render::grid::{self, CursorStyle, Marks, Palette};
 use crate::render::{Geometry, Layout, OVERSCAN, Renderer, crt_map};
 use crate::room::{self, CamStatus, Room, Webcam};
@@ -417,7 +417,7 @@ impl App {
             .clone();
         st.spawn_tab(&first, None)?;
         st.set_room(Room::stand_in());
-        st.renderer.raster.set_text_rows(st.crt.text_mode.rows());
+        st.renderer.raster.set_text_mode(st.crt.text_mode);
         st.relayout();
         if st.power_on_at.is_some() {
             st.play(Sound::PowerOn);
@@ -661,9 +661,9 @@ impl State {
     /// Keep the glyph rasterizer and the webcam in step with the settings,
     /// whichever way they changed (menu, preset, reset).
     fn sync_switches(&mut self) {
-        let rows = self.crt.text_mode.rows();
-        if self.renderer.raster.text_rows() != rows {
-            self.renderer.raster.set_text_rows(rows);
+        let mode = self.crt.text_mode;
+        if self.renderer.raster.text_mode() != mode {
+            self.renderer.raster.set_text_mode(mode);
             self.mode_switch();
             self.damage();
         }
@@ -2434,7 +2434,7 @@ impl State {
             k: [c.tilt, c.pincushion, c.trapezoid, c.composite as u32 as f32],
             l: [warm, resync, 0.0, (self.frames % 2) as f32],
             m: [self.room_avg[0], self.room_avg[1], self.room_avg[2], 0.0],
-            swatch: [[0.0; 4]; 4],
+            swatch: [[0.0; 4]; MAX_SWATCHES],
         };
         for (slot, r) in uniforms.swatch.iter_mut().zip(&swatches) {
             *slot = [
@@ -2518,9 +2518,9 @@ impl Bench {
 /// lingers longest and blue fades first.
 fn phosphor_decay(c: &CrtConfig, dt: f32) -> PersistUniforms {
     let (tail, rgb) = match c.phosphor {
-        Phosphor::Green | Phosphor::Custom => (0.25, [1.0, 1.0, 1.0]),
+        Phosphor::Green | Phosphor::Mint | Phosphor::Custom => (0.25, [1.0, 1.0, 1.0]),
         Phosphor::Amber => (0.45, [1.0, 1.0, 1.0]),
-        Phosphor::White => (0.15, [1.0, 1.0, 1.0]),
+        Phosphor::White | Phosphor::BlueWhite => (0.15, [1.0, 1.0, 1.0]),
         Phosphor::Color => (0.10, [1.0, 0.6, 0.3]),
     };
     let on = c.enabled && c.persistence > 0.0;

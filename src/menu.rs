@@ -106,6 +106,7 @@ pub enum PanelId {
     Room,
     TextMode,
     Presets,
+    Monitors,
     View,
     Sound,
     Saver,
@@ -531,6 +532,10 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                     )
                 })
                 .collect();
+            items.push(Item::Submenu {
+                label: "Monitors",
+                id: PanelId::Monitors,
+            });
             items.push(Item::Separator);
             items.extend(
                 ctx.looks.iter().enumerate().map(|(i, l)| {
@@ -552,6 +557,20 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
             ));
             ("Presets".into(), items)
         }
+        PanelId::Monitors => (
+            "Monitors".into(),
+            Preset::MONITORS
+                .iter()
+                .map(|&p| {
+                    marked(
+                        p.label(),
+                        "",
+                        Action::Preset(p),
+                        Mark::Radio(p.matches(crt)),
+                    )
+                })
+                .collect(),
+        ),
         PanelId::Saver => {
             let sv = &ctx.screensaver;
             let mut items: Vec<Item> = SaverKind::ALL
@@ -1440,11 +1459,12 @@ mod tests {
         line.into_iter().collect()
     }
 
-    const PANELS: [PanelId; 9] = [
+    const PANELS: [PanelId; 10] = [
         PanelId::Root,
         PanelId::Phosphor,
         PanelId::Effects,
         PanelId::Presets,
+        PanelId::Monitors,
         PanelId::View,
         PanelId::Sound,
         PanelId::Saver,
@@ -1487,6 +1507,19 @@ mod tests {
             Some(true)
         );
         assert_eq!(enabled(&items, Action::ToggleBeamSim), Some(false));
+    }
+
+    #[test]
+    fn swatches_fit_the_shader() {
+        for id in PANELS {
+            let (title, items) = build(id, &ctx());
+            let n = Panel::new(id, title, items, Instant::now())
+                .draw()
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::Swatch { .. }))
+                .count();
+            assert!(n <= crate::render::crt::MAX_SWATCHES, "{id:?}: {n}");
+        }
     }
 
     #[test]

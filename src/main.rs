@@ -33,7 +33,7 @@ USAGE:
 OPTIONS:
     -c, --config PATH      Config file (default: retroterm/config.toml in
                            ~/.config, ~/Library/Application Support or %APPDATA%)
-    -p, --phosphor NAME    green | amber | white | custom | color
+    -p, --phosphor NAME    green | mint | amber | white | blue-white | custom | color
         --no-effects       Start with CRT effects disabled
     -e, --command PROG...  Run PROG (and remaining args) instead of the shell
     -h, --help             Show this help
