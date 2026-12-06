@@ -203,6 +203,16 @@ github-release:
     - apk add --no-cache github-cli >/dev/null
     - tag="${CI_COMMIT_TAG:-$RELEASE_TAG}"
     - test -n "$tag"
+    # GitLab throttles push-mirror updates, so a fresh merge may not be on
+    # GitHub yet, and a Release can't target a commit GitHub doesn't have.
+    # Wait for it (up to 15 minutes).
+    - |
+      for i in $(seq 90); do
+        gh api "repos/$GH_REPO/commits/$CI_COMMIT_SHA" >/dev/null 2>&1 && break
+        [ "$i" = 90 ] && { echo "$CI_COMMIT_SHA never reached GitHub"; exit 1; }
+        echo "waiting for the mirror to push $CI_COMMIT_SHA..."
+        sleep 10
+      done
     - |
       if gh release view "$tag" >/dev/null 2>&1; then
         gh release upload "$tag" dist/* --clobber
