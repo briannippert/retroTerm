@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI apps: no console window behind the terminal.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod animation;
 mod app;
 mod burn;
 mod config;

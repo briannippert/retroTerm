@@ -26,11 +26,26 @@ pub enum UserEvent {
 }
 
 #[derive(Clone)]
-pub struct EventProxy(EventLoopProxy<UserEvent>, TabId);
+pub struct EventProxy(EventSink, TabId);
+
+#[derive(Clone)]
+enum EventSink {
+    Window(EventLoopProxy<UserEvent>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<UserEvent>),
+}
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        let _ = self.0.send_event(UserEvent::Term(self.1, event));
+        match &self.0 {
+            EventSink::Window(proxy) => {
+                let _ = proxy.send_event(UserEvent::Term(self.1, event));
+            }
+            #[cfg(test)]
+            EventSink::Test(sender) => {
+                let _ = sender.send(UserEvent::Term(self.1, event));
+            }
+        }
     }
 }
 
@@ -85,6 +100,15 @@ impl Session {
         cell: (f32, f32),
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self> {
+        Self::with_listener(opts, size, cell, EventProxy(EventSink::Window(proxy), id))
+    }
+
+    fn with_listener(
+        opts: SessionOptions,
+        size: TermSize,
+        cell: (f32, f32),
+        listener: EventProxy,
+    ) -> Result<Self> {
         tty::setup_env();
         let shell = opts
             .shell
@@ -108,7 +132,6 @@ impl Session {
             scrolling_history: scrollback,
             ..Default::default()
         };
-        let listener = EventProxy(proxy, id);
         let term = Arc::new(FairMutex::new(Term::new(term_cfg, &size, listener.clone())));
 
         let pty = tty::new(&opts, size.window_size(cell.0, cell.1), 0)?;
@@ -157,5 +180,92 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use alacritty_terminal::index::{Column, Line, Point};
+    use alacritty_terminal::term::TermMode;
+    use std::time::{Duration, Instant};
+
+    fn text(session: &Session) -> String {
+        let term = session.term.lock();
+        let grid = term.grid();
+        (0..grid.screen_lines())
+            .map(|line| {
+                (0..grid.columns())
+                    .map(|col| grid[Point::new(Line(line as i32), Column(col))].c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for terminal");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn real_shell_sessions_handle_io_resize_alternate_screen_and_drop() {
+        let shell = ShellConfig {
+            program: Some("/bin/sh".into()),
+            args: vec![],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let make = |id| {
+            Session::with_listener(
+                SessionOptions {
+                    shell: &shell,
+                    scrollback: 100,
+                    working_directory: None,
+                },
+                TermSize {
+                    columns: 80,
+                    lines: 24,
+                },
+                (8.0, 16.0),
+                EventProxy(EventSink::Test(tx.clone()), id),
+            )
+            .unwrap()
+        };
+        let first = make(1);
+        let second = make(2);
+        first.write("printf 'READY-%s\\n' α\n".as_bytes().to_vec());
+        wait_for(|| text(&first).contains("READY-α"));
+        assert!(!text(&second).contains("READY-α"));
+        first.resize(
+            TermSize {
+                columns: 42,
+                lines: 12,
+            },
+            (8.0, 16.0),
+        );
+        wait_for(|| {
+            let term = first.term.lock();
+            term.columns() == 42 && term.screen_lines() == 12
+        });
+        first.write(b"stty size\n".to_vec());
+        wait_for(|| text(&first).contains("12 42"));
+        first.write(b"printf '\\033[?1049hALT-SCREEN'\n".to_vec());
+        wait_for(|| {
+            let alternate = first.term.lock().mode().contains(TermMode::ALT_SCREEN);
+            alternate && text(&first).contains("ALT-SCREEN")
+        });
+        first.write(b"printf '\\033[?1049l'\n".to_vec());
+        wait_for(|| !first.term.lock().mode().contains(TermMode::ALT_SCREEN));
+        drop(first);
+        second.write(b"printf 'SECOND-%s\\n' OK\n".to_vec());
+        wait_for(|| text(&second).contains("SECOND-OK"));
+        second.write(b"exit\n".to_vec());
+        wait_for(|| {
+            rx.try_iter()
+                .any(|event| matches!(event, UserEvent::Term(2, Event::Exit)))
+        });
     }
 }

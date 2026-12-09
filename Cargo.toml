@@ -17,6 +17,7 @@ log = "0.4.35"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 png = "0.18.1"
 pollster = "1.0.3"
+ring = "0.17.14"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"

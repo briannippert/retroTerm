@@ -71,6 +71,12 @@ linux:
     - cp target/release/retroterm README.md config.example.toml "target/$name/"
     - strip "target/$name/retroterm"
     - tar -C target -czf "dist/$name.tar.gz" "$name"
+    # Exercise the binaries as shipped, without needing a display.
+    - mkdir -p target/smoke-deb target/smoke-tar
+    - dpkg-deb -x "dist/retroterm_${version}_amd64.deb" target/smoke-deb
+    - target/smoke-deb/usr/bin/retroterm --help | grep -q USAGE
+    - tar -xzf "dist/$name.tar.gz" -C target/smoke-tar
+    - target/smoke-tar/$name/retroterm --help | grep -q USAGE
   artifacts:
     name: retroterm-linux
     paths: [dist/]
@@ -125,6 +131,14 @@ macos:
     - packaging/macos/build-macos.sh
     - rm -rf dist && mkdir -p dist
     - cp target/dmg/*.dmg dist/
+    - mkdir -p target/smoke-mount
+    - |
+      mount="$CI_PROJECT_DIR/target/smoke-mount"
+      hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" dist/*.dmg
+      trap 'hdiutil detach -quiet "$mount"' EXIT
+      "$mount/retroTerm.app/Contents/MacOS/retroterm" --help | grep -q USAGE
+      hdiutil detach -quiet "$mount"
+      trap - EXIT
   artifacts:
     name: retroterm-macos
     paths: [dist/]
