@@ -309,7 +309,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     if (dg > 0.0) {
-        let wob = vec2<f32>(sin(t.y * 23.0 + time * 47.0), sin(t.x * 17.0 + time * 39.0));
+        // Drive displacement from the coil clock, independent of frame rate.
+        let phase = u.g.w * TAU * 7.0;
+        let wob = vec2<f32>(sin(t.y * 23.0 + phase), sin(t.x * 17.0 + phase * 0.89));
+        let angle = 0.025 * dg * sin(phase);
+        t += vec2<f32>(0.5 - t.y, t.x - 0.5) * angle;
         let breathe = 1.0 + 0.02 * dg * sin(u.g.w * TAU * 7.0);
         t = (t - 0.5) * breathe + 0.5 + wob * 0.006 * dg;
     }
@@ -348,6 +352,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // the picture's luminance.
     let dd = tp * 2.0 - 1.0;
     // A cold tube is a little soft and misconverged.
+    // Vertical hold settles during the first moments of a cold start.
+    p.y += cold * cold * cold * sin(time * 18.0) * hdpi * 1.25;
     let conv = u.c.x + cold * 1.2 * hdpi;
     var col: vec3<f32>;
     if (mono) {

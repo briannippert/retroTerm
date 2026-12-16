@@ -148,6 +148,7 @@ pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
@@ -221,6 +222,7 @@ impl Renderer {
         let grid = GridPipeline::new(&device);
         let post = PostChain::new(&device, surface_config.format, (w, h));
         Ok(Renderer {
+            adapter,
             surface,
             device,
             queue,
@@ -270,6 +272,11 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                // On X11 a destroyed window can lose its surface before
+                // winit delivers Destroyed. Reconfiguring it panics in wgpu.
+                if !self.adapter.is_surface_supported(&self.surface) {
+                    return false;
+                }
                 log::debug!("surface outdated/lost, reconfiguring");
                 self.surface.configure(&self.device, &self.surface_config);
                 return false;

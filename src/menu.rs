@@ -15,6 +15,14 @@ use crate::config::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    Palette,
+    Profile(crate::config::Performance),
+    Split,
+    Unsplit,
+    FocusPane,
+    ColdStart,
+    ExportLook,
+    ImportLook,
     Copy,
     Paste,
     SelectAll,
@@ -81,6 +89,7 @@ pub enum UpdateStatus {
     Checking,
     /// A newer release: its tag, and whether it has a package to install.
     Available(String, bool),
+    Downloading,
     Installing,
     /// Installed; a restart runs the new version.
     Installed,
@@ -198,6 +207,7 @@ fn update_item(s: &UpdateStatus) -> Item {
         UpdateStatus::Available(tag, false) => {
             action(&format!("Download {tag}..."), "", Action::InstallUpdate)
         }
+        UpdateStatus::Downloading => action("Cancel download", "", Action::InstallUpdate),
         UpdateStatus::Installing => {
             with_enabled(action("Updating...", "", Action::InstallUpdate), false)
         }
@@ -317,6 +327,8 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                         id: PanelId::Sound,
                     },
                     Item::Separator,
+                    action("Commands...", hk!("K"), Action::Palette),
+                    action("Split panes", hk!("L"), Action::Split),
                     action("New tab", hk!("T"), Action::NewTab),
                     action("Close tab", hk!("W"), Action::CloseTab),
                     action("New window", "", Action::NewWindow),

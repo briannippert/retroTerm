@@ -1,5 +1,6 @@
 //! Window, event handling and frame orchestration.
 
+mod workspace;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -153,6 +154,14 @@ fn program_name(shell: &ShellConfig) -> String {
 }
 
 struct State {
+    panes: Option<[usize; 2]>,
+    workspace: Option<std::path::PathBuf>,
+    picker: Option<crate::commands::Picker>,
+    bindings: std::collections::BTreeMap<String, String>,
+    disk: Option<String>,
+    poll_at: Instant,
+    performance: config::Performance,
+    search_due: Option<Instant>,
     window: Arc<Window>,
     renderer: Renderer,
     tabs: Vec<Tab>,
@@ -254,6 +263,7 @@ struct State {
     tick_at: Instant,
     /// The updater's state, and the newer release once one is found.
     update: UpdateStatus,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     update_release: Option<update::Release>,
 }
 
@@ -332,6 +342,26 @@ impl App {
         let now = Instant::now();
         window.request_redraw();
         let mut st = State {
+            panes: None,
+            workspace: self
+                .config_path
+                .as_ref()
+                .filter(|_| {
+                    self.cfg.restore_session
+                        && self.first_command.is_none()
+                        && std::env::var_os("RETROTERM_SCREENSHOT").is_none()
+                        && std::env::var_os("RETROTERM_BENCH").is_none()
+                })
+                .map(|p| p.with_extension("session.toml")),
+            picker: None,
+            bindings: self.cfg.bindings.clone(),
+            disk: self
+                .config_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok()),
+            poll_at: now,
+            performance: self.cfg.performance,
+            search_due: None,
             window,
             renderer,
             tabs: Vec::new(),
@@ -401,6 +431,7 @@ impl App {
             picture_level: 0.0,
             tick_at: now,
             update: UpdateStatus::Idle,
+            cancel: Arc::default(),
             update_release: None,
             screenshot: std::env::var_os("RETROTERM_SCREENSHOT").map(|p| {
                 let delay = std::env::var("RETROTERM_SCREENSHOT_DELAY")
@@ -415,7 +446,13 @@ impl App {
             .as_ref()
             .unwrap_or(&self.cfg.shell)
             .clone();
-        st.spawn_tab(&first, None)?;
+        if let Err(e) = st.restore_workspace() {
+            log::warn!("restore: {e:#}");
+            st.toast(format!("Restore failed: {e}"));
+        }
+        if st.tabs.is_empty() {
+            st.spawn_tab(&first, None)?;
+        }
         st.set_room(Room::stand_in());
         st.renderer.raster.set_text_mode(st.crt.text_mode);
         st.relayout();
@@ -446,12 +483,24 @@ impl State {
             layout.origin_y += screen.cell_h;
             layout.rows -= 1;
         }
+        if let Some([_, right]) = self.panes
+            && screen.cols >= 5
+        {
+            layout.cols = (screen.cols - 1) / 2;
+            if self.active == right {
+                layout.origin_x += (screen.cols - layout.cols) as f32 * layout.cell_w;
+            }
+        }
         let grid_changed = (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.cell_w != self.layout.cell_w
             || layout.cell_h != self.layout.cell_h;
         self.screen = screen;
         self.layout = layout;
         if grid_changed {
+            if let Some(s) = &mut self.search {
+                s.invalidate();
+                s.current = None;
+            }
             for tab in &self.tabs {
                 tab.session
                     .resize(self.term_size(), (layout.cell_w, layout.cell_h));
@@ -528,6 +577,13 @@ impl State {
         }
         // Dropping the session hangs up its shell.
         self.tabs.remove(i);
+        if let Some(pair) = self.panes {
+            self.panes = if pair.contains(&i) {
+                None
+            } else {
+                Some(pair.map(|k| if k > i { k - 1 } else { k }))
+            };
+        }
         if i < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -550,7 +606,14 @@ impl State {
 
     /// Reset per-tab interaction state after the active tab changes.
     fn tab_switched(&mut self) {
+        if let Some([l, r]) = self.panes {
+            if self.active != l && self.active != r {
+                self.panes = Some([l, self.active]);
+            }
+            self.relayout();
+        }
         self.tabs[self.active].bell = false;
+        self.search_due = None;
         self.search = None;
         self.set_hover_link(None);
         self.selecting = false;
@@ -727,9 +790,21 @@ impl State {
         }
     }
 
+    fn continuous(&self) -> bool {
+        match self.performance {
+            config::Performance::Battery => false,
+            config::Performance::Balanced => {
+                self.crt.animate && self.last_damage.elapsed() < Duration::from_secs(2)
+            }
+            config::Performance::Authentic => self.crt.animate,
+            config::Performance::Maximum => true,
+        }
+    }
+
     fn animating(&self) -> bool {
         let now = Instant::now();
-        (self.crt.enabled && self.crt.animate)
+        (self.crt.enabled && self.continuous())
+            || self.search.as_ref().is_some_and(Search::counting)
             || self.beam_subframes() >= 2
             || self
                 .power_on_at
@@ -745,7 +820,7 @@ impl State {
             || self.menu.as_ref().is_some_and(|m| m.animating(now))
             || self.degauss_at.is_some()
             || self.saver.as_ref().is_some_and(|(s, ..)| s.animated())
-            || (self.crt.enabled && self.warm_at.is_some())
+            || (self.crt.enabled && self.crt.warm_up && self.warm_at.is_some())
             || self.mode_switch_at.is_some()
             || self.resize_at.is_some()
     }
@@ -785,6 +860,10 @@ impl State {
         }
         let m = self.mods;
 
+        if self.picker.is_some() {
+            self.picker_key(ev);
+            return;
+        }
         if self.menu.is_some() {
             let key = match &ev.logical_key {
                 Key::Named(NamedKey::Escape) => Some(menu::Key::Escape),
@@ -828,6 +907,15 @@ impl State {
             return;
         }
 
+        if !self.bindings.is_empty()
+            && let PhysicalKey::Code(code) = ev.physical_key
+            && let Some(action) = self.shortcut(code)
+        {
+            if !ev.repeat {
+                self.perform(action);
+            }
+            return;
+        }
         if matches!(ev.logical_key, Key::Named(NamedKey::ContextMenu))
             || (input::is_hotkey(m) && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM))
         {
@@ -839,6 +927,9 @@ impl State {
             && let PhysicalKey::Code(code) = ev.physical_key
         {
             let action = match code {
+                KeyCode::KeyK => Some(Action::Palette),
+                KeyCode::KeyL if ev.repeat => return,
+                KeyCode::KeyL => Some(Action::Split),
                 KeyCode::KeyC => Some(Action::Copy),
                 KeyCode::KeyV => Some(Action::Paste),
                 KeyCode::KeyP => Some(Action::Phosphor(self.crt.phosphor.next())),
@@ -936,6 +1027,33 @@ impl State {
 
     fn perform(&mut self, action: Action) {
         match action {
+            Action::Palette => self.picker = Some(Default::default()),
+            Action::Profile(profile) => {
+                self.performance = profile;
+                self.toast(format!("{profile:?} profile for this window"));
+            }
+            Action::Split => self.split(),
+            Action::FocusPane => {
+                if let Some(i) = self.partner() {
+                    self.switch_tab(i);
+                }
+            }
+            Action::Unsplit => {
+                self.panes = None;
+                self.relayout();
+            }
+            Action::ColdStart => {
+                self.crt.enabled = true;
+                self.crt.warm_up = true;
+                self.warm_at = Some(Instant::now());
+                self.power_on_at = self.warm_at;
+                self.play(Sound::PowerOn);
+            }
+            Action::ExportLook | Action::ImportLook => {
+                if let Err(e) = self.share(action == Action::ExportLook) {
+                    self.toast(format!("Preset error: {e}"));
+                }
+            }
             Action::Copy => self.copy(),
             Action::Paste => self.paste(),
             Action::SelectAll => {
@@ -1149,6 +1267,7 @@ impl State {
 
     /// Close the find bar, leaving the current match selected.
     fn close_search(&mut self) {
+        self.search_due = None;
         if let Some(s) = self.search.take() {
             let mut term = self.tabs[self.active].session.term.lock();
             search::finish(&mut term, s.current.as_ref());
@@ -1158,6 +1277,7 @@ impl State {
     }
 
     fn search_find(&mut self, direction: Direction) {
+        self.search_due = None;
         if let Some(s) = self.search.as_mut() {
             let mut term = self.tabs[self.active].session.term.lock();
             s.find(&mut term, direction);
@@ -1288,8 +1408,8 @@ impl State {
             _ => false,
         };
         if edited {
-            // Search as you type, from the newest output back.
-            self.search_find(Direction::Left);
+            self.search_due = Some(Instant::now() + Duration::from_millis(65));
+            self.damage();
         }
     }
 
@@ -1453,6 +1573,7 @@ impl State {
     fn write_snapshot(&mut self, path: &std::path::Path, only_changed: bool) -> Result<()> {
         let now = self.snapshot();
         config::save(path, &now, only_changed.then_some(&self.saved))?;
+        self.disk = std::fs::read_to_string(path).ok();
         self.unsaved_since = None;
         self.pending = None;
         self.saved = Persisted {
@@ -1484,6 +1605,8 @@ impl State {
         }
         if let Err(e) = self.write_snapshot(&path, true) {
             log::error!("saving settings: {e:#}");
+            self.unsaved_since = Some(Instant::now() + Duration::from_secs(10));
+            self.toast(format!("Autosave failed: {e}"));
         }
     }
 
@@ -1542,7 +1665,7 @@ impl State {
     fn check_update(&mut self, manual: bool) {
         if matches!(
             self.update,
-            UpdateStatus::Checking | UpdateStatus::Installing
+            UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Installing
         ) {
             return;
         }
@@ -1562,11 +1685,24 @@ impl State {
             self.open_url(&rel.page);
             return;
         }
-        self.update = UpdateStatus::Installing;
+        if matches!(self.update, UpdateStatus::Downloading) {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if matches!(self.update, UpdateStatus::Installing) {
+            return;
+        }
+        self.update = UpdateStatus::Downloading;
+        self.cancel = Arc::default();
+        let cancel = self.cancel.clone();
         self.toast(format!("Downloading {}...", rel.tag));
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let result = update::install(&rel).map_err(|e| format!("{e:#}"));
+            let result = update::install(&rel, &cancel, |ev| {
+                let _ = proxy.send_event(UserEvent::Update(ev));
+            })
+            .map_err(|e| format!("{e:#}"));
             let _ = proxy.send_event(UserEvent::Update(update::Event::Installed(result)));
         });
     }
@@ -1593,6 +1729,11 @@ impl State {
                     }
                 }
             },
+            update::Event::Progress(mb) => self.toast(format!("Downloaded {mb} MiB")),
+            update::Event::Installing => {
+                self.update = UpdateStatus::Installing;
+                self.toast("Installing update...".into());
+            }
             update::Event::Installed(Ok(msg)) => {
                 self.update = UpdateStatus::Installed;
                 self.toast(format!("{msg}: restart from the menu to finish"));
@@ -1754,7 +1895,13 @@ impl State {
     /// off or the display is too slow for it.
     fn beam_subframes(&self) -> u32 {
         let c = &self.crt;
-        if !(c.enabled && c.beam_sim) || self.screenshot_run {
+        let beam = match self.performance {
+            config::Performance::Maximum => true,
+            config::Performance::Battery => false,
+            config::Performance::Balanced => self.continuous() && c.beam_sim,
+            config::Performance::Authentic => c.beam_sim,
+        };
+        if !c.enabled || !beam || self.screenshot_run {
             return 0;
         }
         match self.refresh_hz() {
@@ -1848,6 +1995,14 @@ impl State {
         };
         let pressed = state == ElementState::Pressed;
 
+        if self.picker.is_some() {
+            if pressed {
+                self.picker = None;
+                self.swallow_release = true;
+                self.damage();
+            }
+            return;
+        }
         if self.saver.is_some() || (pressed && self.user_input()) {
             // Dismissing click (and its release) doesn't reach the terminal.
             if pressed {
@@ -1883,6 +2038,9 @@ impl State {
             return;
         }
 
+        if pressed && let Some(other) = self.mouse_over_partner() {
+            self.switch_tab(other);
+        }
         // Ctrl+click (Cmd+click on macOS) opens a link; add Shift inside
         // mouse-aware apps.
         if pressed
@@ -1969,6 +2127,13 @@ impl State {
             }
             return;
         }
+        if self.picker.is_some() {
+            return;
+        }
+        if self.held_button.is_none() && !self.selecting && self.mouse_over_partner().is_some() {
+            self.set_hover_link(None);
+            return;
+        }
         self.update_hover_link();
         if self.held_button.is_some() || self.reporting_mouse() {
             let mode = *self.session().term.lock().mode();
@@ -1999,7 +2164,17 @@ impl State {
         }
     }
 
+    fn mouse_over_partner(&self) -> Option<usize> {
+        let other = self.partner()?;
+        let (x, y) = self.mouse_tex_px();
+        let right = x > self.screen.width as f32 / 2.0;
+        (y >= self.layout.origin_y && right == (self.panes?[1] == other)).then_some(other)
+    }
+
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.picker.is_some() {
+            return;
+        }
         if self.user_input() {
             return;
         }
@@ -2019,6 +2194,9 @@ impl State {
             }
             self.damage();
             return;
+        }
+        if let Some(other) = self.mouse_over_partner() {
+            self.switch_tab(other);
         }
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64 * 3.0,
@@ -2075,7 +2253,13 @@ impl State {
         let session = &self.tabs[i].session;
         match ev {
             TermEvent::Wakeup => {
+                if self.partner() == Some(i) {
+                    self.damage();
+                }
                 if active {
+                    if let Some(s) = &mut self.search {
+                        s.invalidate();
+                    }
                     self.damage();
                 }
             }
@@ -2167,7 +2351,11 @@ impl State {
         }
         let dt = (now - self.last_frame).as_secs_f32().min(0.25);
         self.last_frame = now;
-        let time = (now - self.start).as_secs_f32();
+        let time = if self.screenshot_run && !self.crt.animate {
+            0.0
+        } else {
+            (now - self.start).as_secs_f32()
+        };
 
         let beam = if let Some(t0) = self.power_off_at {
             match power_off_curve((now - t0).as_secs_f32()) {
@@ -2183,11 +2371,15 @@ impl State {
             [1.0, 1.0, 0.0]
         };
 
-        let blink_on = ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2);
+        let blink_on = self.screenshot_run
+            || ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2);
         let (cells, chars) = {
             let term = self.tabs[self.active].session.term.lock();
             let matches = match self.search.as_mut() {
-                Some(s) => s.visible_matches(&term),
+                Some(s) => {
+                    s.advance_count(&term);
+                    s.visible_matches(&term)
+                }
                 None => Vec::new(),
             };
             let marks = Marks {
@@ -2211,6 +2403,40 @@ impl State {
             (cells, chars)
         };
         let mut cells = cells;
+        if let Some(i) = self.partner() {
+            let mut peer = self.layout;
+            peer.origin_x = self.screen.origin_x;
+            if i == self.panes.unwrap()[1] {
+                peer.origin_x += (self.screen.cols - peer.cols) as f32 * peer.cell_w;
+            }
+            let term = self.tabs[i].session.term.lock();
+            let second = grid::build(
+                &term,
+                &mut self.renderer.raster,
+                &self.palette,
+                &peer,
+                CursorStyle {
+                    visible: true,
+                    focused: false,
+                },
+                &Marks::default(),
+            );
+            cells.add_pane(second, &peer);
+            let divider = (0..self.layout.rows).map(|row| {
+                (
+                    self.layout.cols,
+                    row + self.screen.rows - self.layout.rows,
+                    '│',
+                    [0.45, 0.45, 0.45, 1.0],
+                )
+            });
+            grid::draw_chars(
+                divider,
+                &mut self.renderer.raster,
+                &self.screen,
+                &mut cells.fg,
+            );
+        }
         match chars {
             Some((cols, rows, chars)) => {
                 let since = (now - self.burn_at).as_secs_f32();
@@ -2276,6 +2502,19 @@ impl State {
                 &self.screen,
                 &mut cells,
             );
+        }
+        if let Some(p) = &self.picker {
+            let rows = p.rows(self.screen.rows);
+            let top = (self.screen.rows - rows.len()) / 2;
+            for (i, text) in rows.iter().enumerate() {
+                grid::draw_find_bar(
+                    text,
+                    top + i,
+                    &mut self.renderer.raster,
+                    &self.screen,
+                    &mut cells,
+                );
+            }
         }
         if self.toast.as_ref().is_some_and(|t| now >= t.until) {
             self.toast = None;
@@ -2364,7 +2603,9 @@ impl State {
             .bell_at
             .map_or(0.0, |t| (1.0 - (now - t).as_secs_f32() / 0.3).max(0.0));
         let subframes = self.beam_subframes();
-        let flicker = if c.animate { c.flicker } else { 0.0 };
+        let animated =
+            self.continuous() || (self.performance == config::Performance::Balanced && c.animate);
+        let flicker = if animated { c.flicker } else { 0.0 };
         self.frames = self.frames.wrapping_add(1);
         let subframe = if subframes >= 2 {
             (self.frames % subframes as u64) as f32
@@ -2444,10 +2685,13 @@ impl State {
                 r[3] / h as f32,
             ];
         }
-        if !c.animate {
+        if !animated {
             uniforms.c[2] = 0.0; // no flicker
             uniforms.c[3] = 0.0; // no noise
             uniforms.d[0] = 0.0; // no hum bar
+        }
+        if self.performance == config::Performance::Battery {
+            uniforms.b[3] = 0.0;
         }
         let capturing = self.screenshot.as_ref().is_some_and(|(at, _)| now >= *at);
         if capturing {
@@ -2457,7 +2701,7 @@ impl State {
             &cells,
             &persist,
             c.bloom_spread * self.scale,
-            c.enabled && c.bloom > 0.0,
+            c.enabled && uniforms.b[3] > 0.0,
             &uniforms,
         );
         if capturing && presented {
@@ -2490,14 +2734,20 @@ impl Bench {
 
     /// Record one frame interval; true when the run is over.
     fn frame(&mut self, now: Instant, interval: Duration) -> bool {
+        // Shader compilation can make the frame straddling the warm-up
+        // boundary longer than the whole measurement window.
         if now < self.start {
+            return false;
+        }
+        if now - interval < self.start {
+            self.start = now;
             return false;
         }
         self.times.push(interval.as_secs_f32() * 1000.0);
         if (now - self.start).as_secs_f32() < self.secs {
             return false;
         }
-        let mut t = self.times.clone();
+        let mut t = std::mem::take(&mut self.times);
         t.sort_by(f32::total_cmp);
         let pct = |p: f32| t[((t.len() - 1) as f32 * p).round() as usize];
         let mean = t.iter().sum::<f32>() / t.len() as f32;
@@ -2574,6 +2824,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => st.begin_power_off(),
+            WindowEvent::Destroyed => st.exit_now = true,
             WindowEvent::Resized(size) => {
                 let changed = st.renderer.size() != (size.width.max(1), size.height.max(1));
                 st.renderer.resize(size.width, size.height);
@@ -2615,6 +2866,9 @@ impl ApplicationHandler<UserEvent> for App {
             && !st.screenshot_run
         {
             st.persist();
+            if let Err(e) = st.save_workspace() {
+                log::error!("save workspace: {e:#}");
+            }
         }
     }
 
@@ -2626,6 +2880,10 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        if st.search_due.is_some_and(|t| Instant::now() >= t) {
+            st.search_find(Direction::Left);
+        }
+        st.reload(Instant::now());
         st.sync_hum();
         st.sync_switches();
         if st
@@ -2646,6 +2904,12 @@ impl ApplicationHandler<UserEvent> for App {
             let since = Instant::now() - st.blink_epoch;
             let n = since.as_millis() / BLINK.as_millis() + 1;
             let mut next = st.blink_epoch + BLINK * n as u32;
+            if st.performance == config::Performance::Balanced && st.crt.enabled && st.crt.animate {
+                next = next.min(st.last_frame + Duration::from_millis(125));
+            }
+            if let Some(due) = st.search_due {
+                next = next.min(due);
+            }
             if let Some(due) = save_due {
                 next = next.min(due);
             }
@@ -2657,6 +2921,21 @@ impl ApplicationHandler<UserEvent> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_skips_frame_spanning_warmup() {
+        let now = Instant::now();
+        let mut bench = Bench {
+            start: now,
+            secs: 1.0,
+            times: Vec::new(),
+        };
+        let first = now + Duration::from_secs(2);
+        assert!(!bench.frame(first, Duration::from_secs(3)));
+        assert!(bench.times.is_empty());
+        assert!(!bench.frame(first + Duration::from_millis(30), Duration::from_millis(30)));
+        assert_eq!(bench.times.len(), 1);
+    }
 
     #[test]
     fn embedded_icon_decodes() {

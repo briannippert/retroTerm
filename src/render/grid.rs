@@ -133,6 +133,19 @@ pub struct FrameCells {
 }
 
 impl FrameCells {
+    pub fn add_pane(&mut self, other: Self, layout: &Layout) {
+        self.bg.push(quad(
+            [
+                layout.origin_x,
+                layout.origin_y,
+                layout.cols as f32 * layout.cell_w,
+                layout.rows as f32 * layout.cell_h,
+            ],
+            other.clear,
+        ));
+        self.bg.extend(other.bg);
+        self.fg.extend(other.fg);
+    }
     /// Rough average brightness of the frame (0..1) for a `w`x`h` px
     /// screen: background rects at full area, glyphs at about a third of
     /// their box, since that's how much of a cell a character's strokes
@@ -552,6 +565,10 @@ pub fn draw_find_bar(
     screen: &Layout,
     out: &mut FrameCells,
 ) {
+    // Opaque rows cover glyphs from all panes, drawn in a separate pass.
+    let y = screen.origin_y + row as f32 * screen.cell_h;
+    out.fg
+        .retain(|g| !(y..y + screen.cell_h).contains(&(g.rect[1] + g.rect[3] * 0.5)));
     const BAR: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
     const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     let (cw, ch) = (screen.cell_w, screen.cell_h);
