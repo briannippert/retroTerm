@@ -369,7 +369,7 @@ pub struct ShellConfig {
 #[serde(rename_all = "lowercase")]
 pub enum Phosphor {
     Green,
-    /// P31, the bluer green of Apple's and Commodore's monitors.
+    /// The bluer green of Apple's and Commodore's monitors.
     Mint,
     Amber,
     White,
@@ -946,7 +946,7 @@ impl Preset {
                 c.phosphor = Phosphor::White;
                 c.scanlines = 0.30;
                 c.bloom = 0.40;
-                c.persistence = 0.04;
+                c.persistence = 0.01;
                 c.mask = 0.10;
             }
             Preset::ColorTv => {
@@ -1042,13 +1042,13 @@ impl Preset {
                 c.curvature = 0.07;
                 c.scanlines = 0.6;
                 c.bloom = 0.7;
-                c.persistence = 0.04;
+                c.persistence = 0.01;
                 c.chromatic = 1.8;
                 c.vignette = 0.45;
                 c.flicker = 0.03;
                 c.smear = 0.1;
             }
-            // White P4 phosphor.
+            // White P4 phosphor: at most 7% of its light is left after 33 ms.
             Preset::DecVt100 => {
                 c.phosphor = Phosphor::White;
                 c.text_mode = TextMode::Dec;
@@ -1056,7 +1056,7 @@ impl Preset {
                 c.curvature = 0.05;
                 c.scanlines = 0.5;
                 c.bloom = 0.5;
-                c.persistence = 0.04;
+                c.persistence = 0.01;
                 c.chromatic = 1.4;
                 c.smear = 0.1;
                 c.noise = 0.02;

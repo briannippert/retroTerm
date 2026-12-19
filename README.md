@@ -9,7 +9,7 @@ A GPU-accelerated terminal emulator that looks like an old CRT. It's written in 
   * scanlines drawn as beam profiles: dim lines are thin, bright lines swell and fill the gaps
   * a phosphor mask on color tubes only (aperture grille, slot mask or shadow mask); monochrome tubes had a continuous phosphor
   * convergence error on color tubes (red and blue land slightly off, more toward the corners) and edge defocus on mono tubes
-  * phosphor afterglow that fades along each phosphor's own curve (amber has a long tail; on a color tube blue fades first and red lingers)
+  * phosphor afterglow with a fade tuned by eye for each phosphor (amber has a long tail; on a color tube blue fades first and red lingers)
   * a tight glow plus wide halation from light scattering in the glass
   * vignette, flicker, horizontal sync jitter, a hum bar that rolls at the mains beat (about one pass every 16 s) and a glass reflection
   * high-voltage sag: a bright picture grows and dims slightly
