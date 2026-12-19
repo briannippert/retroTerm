@@ -26,6 +26,10 @@ pub struct CrtUniforms {
     pub k: [f32; 4],
     pub l: [f32; 4],
     pub m: [f32; 4],
+    /// Cursor drawn here rather than in the scene: rect (px), color (w: 0
+    /// none, 1 solid, 2 block), then cell text, cell background and clear
+    /// colors (sRGB).
+    pub cursor: [[f32; 4]; 5],
     /// Rects (texture uv x0,y0,x1,y1) shown without mono tint.
     pub swatch: [[f32; 4]; MAX_SWATCHES],
 }

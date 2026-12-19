@@ -25,6 +25,7 @@ pub fn commands() -> impl Iterator<Item = (&'static str, Action)> {
         ("Toggle fullscreen", ToggleFullscreen),
         ("Toggle effects", ToggleEffects),
         ("Toggle animation", ToggleAnimate),
+        ("Toggle cursor glow", ToggleCursorGlow),
         ("Larger font", FontLarger),
         ("Smaller font", FontSmaller),
         ("Reset font", FontReset),

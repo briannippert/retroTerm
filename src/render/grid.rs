@@ -134,6 +134,21 @@ pub struct FrameCells {
     /// The cursor is on screen and not hidden by the program, so blinking
     /// changes the picture.
     pub cursor: bool,
+    /// The cursor, when the CRT pass draws it instead of these cells.
+    pub overlay: Option<CursorOverlay>,
+}
+
+/// A cursor drawn by the CRT pass, over the finished glow. Colors are sRGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorOverlay {
+    /// Pixels: x0, y0, x1, y1.
+    pub rect: [f32; 4],
+    pub color: [f32; 4],
+    /// Covers the whole cell, so the character shows in `clear`.
+    pub block: bool,
+    /// The cell's own colors, to find the character under a block.
+    pub fg: [f32; 4],
+    pub bg: [f32; 4],
 }
 
 impl FrameCells {
@@ -196,6 +211,8 @@ const CURRENT_FG: Rgb = Rgb { r: 0, g: 0, b: 0 };
 pub struct CursorStyle {
     pub visible: bool,
     pub focused: bool,
+    /// Leave a focused cursor to the CRT pass (see [`CursorOverlay`]).
+    pub overlay: bool,
 }
 
 pub fn build<T: EventListener>(
@@ -215,6 +232,7 @@ pub fn build<T: EventListener>(
         fg: Vec::with_capacity(layout.cols * layout.rows),
         clear: to_f32(default_bg),
         cursor: false,
+        overlay: None,
     };
 
     let cursor_vp = point_to_viewport(content.display_offset, content.cursor.point);
@@ -262,10 +280,31 @@ pub fn build<T: EventListener>(
             fg = bg;
         }
 
-        let is_cursor = cursor.visible
-            && cursor_shape != CursorShape::Hidden
+        let mut is_cursor = cursor_shape != CursorShape::Hidden
             && cursor_vp.is_some_and(|c| c.line == vp.line && c.column == vp.column);
         let cursor_color = colors[NamedColor::Cursor as usize].unwrap_or(fg);
+        let thick = (ch / 12.0).round().max(1.0);
+        if is_cursor && cursor.overlay && cursor.focused {
+            let rect = match cursor_shape {
+                CursorShape::Block => Some([x, y, x + width, y + ch]),
+                CursorShape::Underline => Some([x, y + ch - 2.0 * thick, x + width, y + ch]),
+                CursorShape::Beam => Some([x, y, x + 2.0 * thick, y + ch]),
+                _ => None,
+            };
+            if let Some(rect) = rect {
+                out.overlay = Some(CursorOverlay {
+                    rect,
+                    color: to_f32(cursor_color),
+                    block: cursor_shape == CursorShape::Block,
+                    fg: to_f32(fg),
+                    bg: to_f32(bg),
+                });
+                // Its blinking no longer changes these cells.
+                out.cursor = false;
+                is_cursor = false;
+            }
+        }
+        is_cursor &= cursor.visible;
 
         if is_cursor && cursor.focused && cursor_shape == CursorShape::Block {
             bg = cursor_color;
@@ -278,7 +317,7 @@ pub fn build<T: EventListener>(
 
         if is_cursor {
             let c = to_f32(cursor_color);
-            let t = (ch / 12.0).round().max(1.0);
+            let t = thick;
             match (cursor.focused, cursor_shape) {
                 (true, CursorShape::Block) => {}
                 (true, CursorShape::Underline) => {
@@ -832,6 +871,7 @@ mod tests {
             fg: Vec::new(),
             clear: [0.0, 0.0, 0.0, 1.0],
             cursor: false,
+            overlay: None,
         };
         assert_eq!(dark.picture_level(100.0, 100.0), 0.0);
         // A white background over half the screen.
@@ -846,6 +886,7 @@ mod tests {
             fg: vec![inst([0.0, 0.0, 100.0, 100.0], 1.0)],
             clear: [0.0, 0.0, 0.0, 1.0],
             cursor: false,
+            overlay: None,
         };
         let l = text.picture_level(100.0, 100.0);
         assert!(l > 0.2 && l < 0.5, "{l}");

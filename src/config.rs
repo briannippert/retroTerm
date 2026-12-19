@@ -237,6 +237,7 @@ fn keep_switches(look: CrtConfig, base: &CrtConfig) -> CrtConfig {
         composite: base.composite,
         warm_up: base.warm_up,
         mode_switch: base.mode_switch,
+        cursor_glow: base.cursor_glow,
         webcam: base.webcam,
         text_mode: base.text_mode,
         ..look
@@ -638,6 +639,9 @@ pub struct CrtConfig {
     /// Text size changes, fullscreen and window resizes click a relay and
     /// make the picture re-sync, like a monitor changing video mode.
     pub mode_switch: bool,
+    /// The blinking cursor glows and fades like the rest of the picture.
+    /// Off saves power: its blink no longer reruns the glow passes.
+    pub cursor_glow: bool,
     /// Take the room's light and reflection from the webcam.
     pub webcam: bool,
     pub text_mode: TextMode,
@@ -691,6 +695,7 @@ impl Default for CrtConfig {
             composite: false,
             warm_up: true,
             mode_switch: true,
+            cursor_glow: true,
             webcam: false,
             text_mode: TextMode::Native,
         }
@@ -1376,6 +1381,7 @@ pub fn update_config_text(
         ("composite", crt.composite, bc.map(|b| b.composite)),
         ("warm_up", crt.warm_up, bc.map(|b| b.warm_up)),
         ("mode_switch", crt.mode_switch, bc.map(|b| b.mode_switch)),
+        ("cursor_glow", crt.cursor_glow, bc.map(|b| b.cursor_glow)),
         ("webcam", crt.webcam, bc.map(|b| b.webcam)),
     ] {
         put_if(t, key, now, then, Value::from(now));
@@ -1441,6 +1447,7 @@ pub fn export_preset(p: &Persisted) -> Result<String> {
         "power_on",
         "warm_up",
         "mode_switch",
+        "cursor_glow",
         "beam_sim",
         "burn_in",
         "enabled",
@@ -1482,6 +1489,7 @@ pub fn import_preset(text: &str, base: &CrtConfig) -> Result<CrtConfig> {
         power_on: base.power_on,
         warm_up: base.warm_up,
         mode_switch: base.mode_switch,
+        cursor_glow: base.cursor_glow,
         beam_sim: base.beam_sim,
         burn_in: base.burn_in,
         ..c

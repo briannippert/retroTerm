@@ -14,6 +14,7 @@ struct Crt {
     k: vec4<f32>, // monitor controls: tilt, pincushion, trapezoid (-1..1); composite (0/1)
     l: vec4<f32>, // warm-up (0 cold .. 1 warm), secs since a mode switch (<0 none), unused, frame number
     m: vec4<f32>, // room's average color (linear rgb), unused
+    cursor: array<vec4<f32>, 5>, // rect (px x0,y0,x1,y1); color + kind (0 none, 1 solid, 2 block); cell text, cell background, clear color (sRGB)
     swatch: array<vec4<f32>, 7>, // MAX_SWATCHES in src/render/crt.rs: uv rects that keep their true color
 };
 
@@ -149,6 +150,26 @@ fn signal(p: vec2<f32>, col_in: vec3<f32>, res: vec2<f32>, mono: bool) -> vec3<f
         col = max(col * (1.0 + edge * 0.35 * dots), vec3<f32>(0.0));
     }
     return col;
+}
+
+// The cursor, when it's kept out of the glow passes to save power. `col` is
+// the picture at pixel `p`; a block shows the character under it cut out.
+fn cursor(p: vec2<f32>, col: vec3<f32>) -> vec3<f32> {
+    let kind = u.cursor[1].w;
+    if (kind < 0.5) {
+        return col;
+    }
+    let r = u.cursor[0];
+    let d = clamp(min(p - r.xy, r.zw - p) + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    var c = u.cursor[1].rgb;
+    if (kind > 1.5) {
+        // How much of this pixel the character covers.
+        let ink = u.cursor[2].rgb - u.cursor[3].rgb;
+        let here = linear_to_srgb(col) - u.cursor[3].rgb;
+        let cover = clamp(dot(here, ink) / max(dot(ink, ink), 1e-4), 0.0, 1.0);
+        c = mix(c, u.cursor[4].rgb, cover);
+    }
+    return mix(col, srgb_to_linear(c), d.x * d.y);
 }
 
 // 1 inside the rounded-rectangle tube face, 0 outside, anti-aliased edge.
@@ -382,6 +403,7 @@ fn fs_main(in: CrtIn) -> @location(0) vec4<f32> {
     } else {
         col = video(p, 0.0, res);
     }
+    col = cursor(p, col);
     col = signal(p, col, res, mono);
     col *= beam_profile(p.y, luma(col));
     if (!mono) {
