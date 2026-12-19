@@ -48,6 +48,8 @@ const POWER_ON_SECS: f32 = 0.9;
 pub(crate) const POWER_OFF_SECS: f32 = 0.75;
 /// Tube corner radius, as a fraction of the window's shorter side.
 const TUBE_CORNER: f32 = 0.04;
+/// How often a hidden window still wakes for timers (config reload, saver).
+const HIDDEN_WAKE: Duration = Duration::from_millis(750);
 /// Keep animating this long after output so persistence trails can fade.
 const SETTLE: Duration = Duration::from_millis(600);
 
@@ -153,6 +155,33 @@ fn program_name(shell: &ShellConfig) -> String {
         .unwrap_or_else(|| "shell".into())
 }
 
+/// What a built picture depends on besides the changes `damage` reports.
+#[derive(Clone, Copy, PartialEq)]
+struct PictureKey {
+    /// The blinking cursor is showing.
+    blink: bool,
+    /// Glyph atlas generation.
+    atlas: u64,
+}
+
+#[derive(Default)]
+struct Picture {
+    cells: grid::FrameCells,
+    swatches: Vec<[f32; 4]>,
+    level: f32,
+    /// None: something changed, so rebuild.
+    key: Option<PictureKey>,
+}
+
+impl Picture {
+    fn reusable(&self, now: PictureKey, dynamic: bool) -> bool {
+        !dynamic
+            && self.key.is_some_and(|k| {
+                k.atlas == now.atlas && (k.blink == now.blink || !self.cells.cursor)
+            })
+    }
+}
+
 struct State {
     panes: Option<[usize; 2]>,
     workspace: Option<std::path::PathBuf>,
@@ -230,6 +259,10 @@ struct State {
     /// Frames drawn, for the beam simulation's subframe.
     frames: u64,
     last_damage: Instant,
+    /// The last picture built, reused until something in it changes.
+    picture: Picture,
+    /// The window system says the window is completely covered.
+    occluded: bool,
     blink_epoch: Instant,
     power_on_at: Option<Instant>,
     power_off_at: Option<Instant>,
@@ -413,6 +446,8 @@ impl App {
             last_frame: now,
             frames: 0,
             last_damage: now,
+            picture: Picture::default(),
+            occluded: false,
             blink_epoch: now,
             power_on_at: (self.cfg.crt.power_on && self.cfg.crt.enabled).then_some(now),
             power_off_at: None,
@@ -773,7 +808,9 @@ impl State {
         }
     }
 
+    /// Something visible changed: rebuild the picture and redraw.
     fn damage(&mut self) {
+        self.picture.key = None;
         self.last_damage = Instant::now();
         self.window.request_redraw();
     }
@@ -1021,6 +1058,7 @@ impl State {
                 term.selection = None;
             }
             self.blink_epoch = Instant::now();
+            self.damage();
             self.session().write(bytes);
         }
     }
@@ -2341,38 +2379,13 @@ impl State {
 
     // ------------------------------------------------------------ drawing
 
-    fn draw(&mut self) {
-        let now = Instant::now();
-        if let Some(b) = self.bench.as_mut()
-            && b.frame(now, now - self.last_frame)
-        {
-            self.bench = None;
-            self.exit_now = true;
-        }
-        let dt = (now - self.last_frame).as_secs_f32().min(0.25);
-        self.last_frame = now;
-        let time = if self.screenshot_run && !self.crt.animate {
-            0.0
-        } else {
-            (now - self.start).as_secs_f32()
-        };
-
-        let beam = if let Some(t0) = self.power_off_at {
-            match power_off_curve((now - t0).as_secs_f32()) {
-                Some(b) => b,
-                None => {
-                    self.exit_now = true;
-                    [0.0, 0.0, 0.0]
-                }
-            }
-        } else if let Some(t0) = self.power_on_at {
-            power_on_curve((now - t0).as_secs_f32())
-        } else {
-            [1.0, 1.0, 0.0]
-        };
-
-        let blink_on = self.screenshot_run
-            || ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2);
+    /// Everything on screen as quads, plus the menu's true-color swatches.
+    fn build_cells(
+        &mut self,
+        now: Instant,
+        dt: f32,
+        blink_on: bool,
+    ) -> (grid::FrameCells, Vec<[f32; 4]>) {
         let (cells, chars) = {
             let term = self.tabs[self.active].session.term.lock();
             let matches = match self.search.as_mut() {
@@ -2550,6 +2563,7 @@ impl State {
                 bg: Vec::new(),
                 fg: Vec::new(),
                 clear: [0.0, 0.0, 0.0, 1.0],
+                cursor: false,
             };
             grid::draw_chars(
                 glyphs,
@@ -2558,6 +2572,77 @@ impl State {
                 &mut cells.fg,
             );
             swatches.clear();
+        }
+        (cells, swatches)
+    }
+
+    /// Nobody can see the window, and nothing needs its frames.
+    fn hidden(&self) -> bool {
+        self.occluded
+            && self.power_off_at.is_none()
+            && self.screenshot.is_none()
+            && self.bench.is_none()
+    }
+
+    fn draw(&mut self) {
+        if self.hidden() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(b) = self.bench.as_mut()
+            && b.frame(now, now - self.last_frame)
+        {
+            if let Some(gpu) = self.renderer.gpu_report() {
+                eprintln!("{gpu}");
+            }
+            self.bench = None;
+            self.exit_now = true;
+        }
+        let dt = (now - self.last_frame).as_secs_f32().min(0.25);
+        self.last_frame = now;
+        let time = if self.screenshot_run && !self.crt.animate {
+            0.0
+        } else {
+            (now - self.start).as_secs_f32()
+        };
+
+        let beam = if let Some(t0) = self.power_off_at {
+            match power_off_curve((now - t0).as_secs_f32()) {
+                Some(b) => b,
+                None => {
+                    self.exit_now = true;
+                    [0.0, 0.0, 0.0]
+                }
+            }
+        } else if let Some(t0) = self.power_on_at {
+            power_on_curve((now - t0).as_secs_f32())
+        } else {
+            [1.0, 1.0, 0.0]
+        };
+
+        let blink_on = self.screenshot_run
+            || ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2);
+        // Menus, toasts, savers, burn-in and a running match count change
+        // on their own. Everything else goes through `damage`.
+        let dynamic = self.menu.is_some()
+            || self.toast.is_some()
+            || self.saver.is_some()
+            || (self.crt.enabled && self.crt.burn_in > 0.0)
+            || self.search.as_ref().is_some_and(Search::counting);
+        let key = PictureKey {
+            blink: blink_on || !self.focused,
+            atlas: self.renderer.raster.generation,
+        };
+        let changed = !self.picture.reusable(key, dynamic);
+        if changed {
+            let (cells, swatches) = self.build_cells(now, dt, blink_on);
+            let (w, h) = self.renderer.size();
+            self.picture = Picture {
+                level: cells.picture_level(w as f32, h as f32),
+                cells,
+                swatches,
+                key: (!dynamic).then_some(key),
+            };
         }
         if self
             .degauss_at
@@ -2568,10 +2653,7 @@ impl State {
         let degauss = self.degauss_at.map_or(-1.0, |t| (now - t).as_secs_f32());
 
         // The hum follows the picture's brightness; a sudden jump ticks.
-        let level = {
-            let (w, h) = self.renderer.size();
-            cells.picture_level(w as f32, h as f32)
-        };
+        let level = self.picture.level;
         self.audio.set_load(level * 1.5);
         if self.sound.hum
             && (level - self.picture_level).abs() > 0.15
@@ -2677,7 +2759,7 @@ impl State {
             m: [self.room_avg[0], self.room_avg[1], self.room_avg[2], 0.0],
             swatch: [[0.0; 4]; MAX_SWATCHES],
         };
-        for (slot, r) in uniforms.swatch.iter_mut().zip(&swatches) {
+        for (slot, r) in uniforms.swatch.iter_mut().zip(&self.picture.swatches) {
             *slot = [
                 r[0] / w as f32,
                 r[1] / h as f32,
@@ -2698,12 +2780,20 @@ impl State {
             self.renderer.capture = self.screenshot.as_ref().map(|(_, p)| p.clone());
         }
         let presented = self.renderer.render(
-            &cells,
+            &self.picture.cells,
+            changed,
             &persist,
             c.bloom_spread * self.scale,
             c.enabled && uniforms.b[3] > 0.0,
             &uniforms,
         );
+        if !presented {
+            // The GPU never got this picture: send it again next time.
+            self.picture.key = None;
+        }
+        if let Some(b) = self.bench.as_mut() {
+            b.cpu(now.elapsed().saturating_sub(self.renderer.waited));
+        }
         if capturing && presented {
             self.screenshot = None;
             self.exit_now = true;
@@ -2718,6 +2808,8 @@ struct Bench {
     start: Instant,
     secs: f32,
     times: Vec<f32>,
+    /// CPU milliseconds spent drawing each frame, without display waits.
+    cpu: Vec<f32>,
 }
 
 impl Bench {
@@ -2729,7 +2821,15 @@ impl Bench {
             start: now + Self::WARMUP,
             secs: secs.max(1.0),
             times: Vec::new(),
+            cpu: Vec::new(),
         })
+    }
+
+    /// Record the CPU time of a measured frame.
+    fn cpu(&mut self, time: Duration) {
+        if !self.times.is_empty() {
+            self.cpu.push(time.as_secs_f32() * 1000.0);
+        }
     }
 
     /// Record one frame interval; true when the run is over.
@@ -2751,8 +2851,9 @@ impl Bench {
         t.sort_by(f32::total_cmp);
         let pct = |p: f32| t[((t.len() - 1) as f32 * p).round() as usize];
         let mean = t.iter().sum::<f32>() / t.len() as f32;
+        let cpu = self.cpu.iter().sum::<f32>() / self.cpu.len().max(1) as f32;
         eprintln!(
-            "bench: {} frames, mean {mean:.2} ms ({:.0} fps), p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+            "bench: {} frames, mean {mean:.2} ms ({:.0} fps), p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, cpu {cpu:.3} ms",
             t.len(),
             1000.0 / mean,
             pct(0.5),
@@ -2795,7 +2896,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(st)) = (cause, &self.state) {
+        if let (StartCause::ResumeTimeReached { .. }, Some(st)) = (cause, &self.state)
+            && !st.hidden()
+        {
             st.window.request_redraw();
         }
     }
@@ -2849,6 +2952,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 st.damage();
             }
+            WindowEvent::Occluded(o) => {
+                st.occluded = o;
+                if !o {
+                    st.damage();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => st.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => st.on_mouse_move(position),
             WindowEvent::MouseInput { state, button, .. } => st.on_mouse_button(button, state),
@@ -2876,7 +2985,10 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
-        if st.exit_now {
+        // A hidden window may get no frames, so the power-off can't rely on
+        // drawing one to finish.
+        let power_off = Duration::from_secs_f32(POWER_OFF_SECS);
+        if st.exit_now || st.power_off_at.is_some_and(|t| t.elapsed() > 2 * power_off) {
             event_loop.exit();
             return;
         }
@@ -2896,8 +3008,18 @@ impl ApplicationHandler<UserEvent> for App {
         st.audio.idle(Instant::now());
         st.check_saver(Instant::now());
         let save_due = st.autosave(Instant::now());
-        if st.animating() {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        if st.hidden() {
+            // Keep the timers above going, without drawing.
+            let next = Instant::now() + HIDDEN_WAKE;
+            let next = [st.search_due, save_due]
+                .into_iter()
+                .flatten()
+                .fold(next, Instant::min);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        } else if st.animating() {
+            // Vsync paces this. The timer is for a hidden window whose
+            // frames the compositor holds back.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + HIDDEN_WAKE));
             st.window.request_redraw();
         } else {
             // Idle: wake only for the next cursor blink or a pending save.
@@ -2929,12 +3051,34 @@ mod tests {
             start: now,
             secs: 1.0,
             times: Vec::new(),
+            cpu: Vec::new(),
         };
         let first = now + Duration::from_secs(2);
         assert!(!bench.frame(first, Duration::from_secs(3)));
         assert!(bench.times.is_empty());
         assert!(!bench.frame(first + Duration::from_millis(30), Duration::from_millis(30)));
         assert_eq!(bench.times.len(), 1);
+    }
+
+    #[test]
+    fn picture_is_reused_until_something_changes() {
+        let key = PictureKey {
+            blink: true,
+            atlas: 1,
+        };
+        let off = PictureKey {
+            blink: false,
+            ..key
+        };
+        let mut p = Picture::default();
+        assert!(!p.reusable(key, false), "nothing built yet");
+        p.key = Some(key);
+        assert!(p.reusable(key, false));
+        assert!(!p.reusable(key, true), "menus and savers always rebuild");
+        assert!(!p.reusable(PictureKey { atlas: 2, ..key }, false));
+        assert!(p.reusable(off, false), "no cursor to blink");
+        p.cells.cursor = true;
+        assert!(!p.reusable(off, false), "cursor blinked");
     }
 
     #[test]

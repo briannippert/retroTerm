@@ -13,8 +13,10 @@ export XDG_RUNTIME_DIR="$out"
 cp "$dir/config.toml" "$out/config.toml"
 for mode in green amber white color; do
     if [ "${1:-}" = bench ]; then
-        echo "$mode"
-        RETROTERM_BENCH=${SECONDS_PER_RUN:-5} timeout 90 "$bin" -c "$out/config.toml" -p "$mode" -e sh "$dir/scene.sh"
+        for scene in scene scroll; do
+            echo "$mode $scene"
+            RETROTERM_BENCH=${SECONDS_PER_RUN:-5} timeout 90 "$bin" -c "$out/config.toml" -p "$mode" -e sh "$dir/$scene.sh"
+        done
         continue
     fi
     RETROTERM_SCREENSHOT="$out/$mode.png" RETROTERM_SCREENSHOT_DELAY=1 timeout 20 "$bin" -c "$out/config.toml" -p "$mode" -e sh "$dir/scene.sh"

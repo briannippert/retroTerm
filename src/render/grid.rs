@@ -126,10 +126,14 @@ pub fn to_f32(c: Rgb) -> [f32; 4] {
 
 // ---------------------------------------------------------------- building
 
+#[derive(Default)]
 pub struct FrameCells {
     pub bg: Vec<Instance>,
     pub fg: Vec<Instance>,
     pub clear: [f32; 4],
+    /// The cursor is on screen and not hidden by the program, so blinking
+    /// changes the picture.
+    pub cursor: bool,
 }
 
 impl FrameCells {
@@ -210,10 +214,13 @@ pub fn build<T: EventListener>(
         bg: Vec::with_capacity(256),
         fg: Vec::with_capacity(layout.cols * layout.rows),
         clear: to_f32(default_bg),
+        cursor: false,
     };
 
     let cursor_vp = point_to_viewport(content.display_offset, content.cursor.point);
     let cursor_shape = content.cursor.shape;
+    out.cursor = cursor_shape != CursorShape::Hidden
+        && cursor_vp.is_some_and(|c| c.line < layout.rows && c.column.0 < layout.cols);
     let selection = content.selection;
 
     for indexed in content.display_iter {
@@ -721,31 +728,35 @@ impl GridPipeline {
     }
 
     pub fn upload_atlas(&self, queue: &wgpu::Queue, raster: &mut FontRaster) {
-        if !raster.dirty {
+        let Some(rows) = raster.dirty.take() else {
             return;
-        }
+        };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: rows.start,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
-            &raster.pixels,
+            &raster.pixels[(rows.start * ATLAS_SIZE) as usize..(rows.end * ATLAS_SIZE) as usize],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(ATLAS_SIZE),
-                rows_per_image: Some(ATLAS_SIZE),
+                rows_per_image: Some(rows.end - rows.start),
             },
             wgpu::Extent3d {
                 width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
+                height: rows.end - rows.start,
                 depth_or_array_layers: 1,
             },
         );
-        raster.dirty = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -754,6 +765,7 @@ impl GridPipeline {
         target: &wgpu::TextureView,
         size: (u32, u32),
         cells: &FrameCells,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
     ) {
         let total = cells.bg.len() + cells.fg.len();
         if total > self.capacity {
@@ -790,7 +802,7 @@ impl GridPipeline {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -819,6 +831,7 @@ mod tests {
             bg: Vec::new(),
             fg: Vec::new(),
             clear: [0.0, 0.0, 0.0, 1.0],
+            cursor: false,
         };
         assert_eq!(dark.picture_level(100.0, 100.0), 0.0);
         // A white background over half the screen.
@@ -832,6 +845,7 @@ mod tests {
             bg: Vec::new(),
             fg: vec![inst([0.0, 0.0, 100.0, 100.0], 1.0)],
             clear: [0.0, 0.0, 0.0, 1.0],
+            cursor: false,
         };
         let l = text.picture_level(100.0, 100.0);
         assert!(l > 0.2 && l < 0.5, "{l}");

@@ -204,7 +204,7 @@ cargo test --locked benchmark_search -- --ignored --nocapture
 BIN=target/debug/retroterm xvfb-run -a tests/visual/run.sh bench
 ```
 
-The visual test compares green, amber, white and color captures against the PNGs in `tests/visual`. To deliberately replace them after a rendering change, run `xvfb-run -a tests/visual/run.sh record` and review the image diffs. The workspace test exercises real shells, a custom keybinding, live reload, pane focus and a restart. The search benchmark uses 100,000 lines. For performance comparisons use the same binary profile and driver on every run.
+The visual test compares green, amber, white and color captures against the PNGs in `tests/visual`. To deliberately replace them after a rendering change, run `xvfb-run -a tests/visual/run.sh record` and review the image diffs. The workspace test exercises real shells, a custom keybinding, live reload, pane focus and a restart. The search benchmark uses 100,000 lines. The render benchmark runs a still and a scrolling scene, and prints CPU time per frame plus GPU time per pass where the driver supports timestamps. For performance comparisons use the same binary profile and driver on every run.
 
 ## Mouse
 
