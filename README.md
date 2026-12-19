@@ -9,7 +9,7 @@ A GPU-accelerated terminal emulator that looks like an old CRT. It's written in 
   * scanlines drawn as beam profiles: dim lines are thin, bright lines swell and fill the gaps
   * a phosphor mask on color tubes only (aperture grille, slot mask or shadow mask); monochrome tubes had a continuous phosphor
   * convergence error on color tubes (red and blue land slightly off, more toward the corners) and edge defocus on mono tubes
-  * phosphor afterglow that fades along each phosphor's own curve (amber has a long tail; on a color tube blue fades first and red lingers)
+  * phosphor afterglow with a fade tuned by eye for each phosphor (amber has a long tail; on a color tube blue fades first and red lingers)
   * a tight glow plus wide halation from light scattering in the glass
   * vignette, flicker, horizontal sync jitter, a hum bar that rolls at the mains beat (about one pass every 16 s) and a glass reflection
   * high-voltage sag: a bright picture grows and dims slightly
@@ -103,7 +103,7 @@ On macOS, use **Cmd** in place of **Ctrl+Shift** (Cmd+C / Cmd+V to copy and past
 
 ## Commands and live configuration
 
-Press **Ctrl+Shift+K** (**Cmd+K** on macOS) and type part of a command or monitor name. Use ↑ and ↓ to select, Enter to run, and Esc to dismiss. The right-click menu also has **Commands...**.
+Press **Ctrl+Shift+K** (**Cmd+K** on macOS) and type part of a command or monitor name. Use ↑ and ↓ to select, Enter to run, and Esc to dismiss.
 
 Custom shortcuts go in `[bindings]`. Use a command name from the palette or `Palette` itself. Shortcuts match physical keys, take precedence over the defaults and ignore auto-repeat. Write modifiers in the order `ctrl`, `alt`, `shift`, `super` (Command on macOS), followed by a letter or a winit key code such as `F6`, `Digit1` or `ArrowRight`.
 
@@ -119,7 +119,7 @@ Editing the config updates shortcuts, the performance profile, CRT settings, sav
 
 ## Tabs and panes
 
-When more than one tab is open, the top row becomes a tab bar. Click a tab to switch to it, middle-click a tab to close it, or click `[+]` to open a new one. New Tab and Close Tab are also in the right-click menu. A tab's label is the title its shell sets, and a ♪ marks a tab whose bell rang in the background. On Linux, a new tab starts in the current tab's directory. `-e PROGRAM` runs only in the first tab; later tabs open your shell. Closing the last tab, or exiting its shell, closes the window.
+When more than one tab is open, the top row becomes a tab bar. Click a tab to switch to it, middle-click a tab to close it, or click `[+]` to open a new one. New tab and Close tab are also in the command palette. A tab's label is the title its shell sets, and a ♪ marks a tab whose bell rang in the background. On Linux, a new tab starts in the current tab's directory. `-e PROGRAM` runs only in the first tab; later tabs open your shell. Closing the last tab, or exiting its shell, closes the window.
 
 
 **Split panes** opens a fresh shell to the right of the current tab. Click a pane or run **Focus other pane**. Selecting another tab replaces the right pane. **Unsplit panes** keeps both shells open as tabs. Closing either visible tab also ends the split.
@@ -142,7 +142,7 @@ Use **Copy preset** to put the current visual settings on the clipboard as TOML.
 ## CRT extras
 
 * **Degauss** (Ctrl+Shift+D, or Effects → Degauss): the picture shakes and rainbow blotches swirl and fade over about two seconds, the way a monitor's degaussing coil did, with the matching "bwong".
-* **Custom phosphor:** pick any hue and saturation from the Phosphor menu. It works like the other mono phosphors.
+* **Custom phosphor:** pick any hue and saturation from **Settings → Phosphor**. It works like the other mono phosphors.
 * **Saved looks:** save your tuned settings as named looks in the Presets menu. **Save current look...** asks for a name in a bar at the bottom of the screen (Enter saves, Esc cancels), and **Rename this look...** renames the selected one. They're stored as `[[look]]` tables in the config.
 * **Monitors** (Presets → Monitors): looks modeled on real monitors: Apple Monitor II and III, Commodore 1702, 1084 and PET 2001, DEC VT100 and VT220 (amber), IBM 5151, 5153 and 5154, and Sony Trinitron. They're tuned by eye, not measured. Besides the phosphor and sliders, they set the tube shape, the **Text mode** of the machine they came with and, on color monitors, the mask and composite signal. The other presets leave those as they are, so to get smooth text back, pick **Native resolution** in Effects → Text mode.
 * **Tube** (Effects → Tube): choose the color mask (aperture grille, slot mask or shadow mask) and the glass shape (spherical, or flat-vertical like a Trinitron).
@@ -179,11 +179,11 @@ retroTerm makes the noises an old monitor made. All of them are synthesized in c
 * **CRT hum** (off by default): the steady high-pitched whine of a running set, from the flyback transformer at the 15.7 kHz line rate, plus a faint mains buzz. It fades in and out, and follows the volume setting. Like a real flyback, it works harder on a bright picture: a white screen makes it louder and a touch lower, and a sudden jump in brightness gives a little static tick from the glass.
 * **Mode switch:** a relay clacks twice as the picture re-syncs (see [CRT extras](#crt-extras)).
 
-The **Sound** submenu turns sound effects, key clicks and the CRT hum on or off, sets the volume (Quiet, Medium or Loud) and has a **Test sound** button that plays a degauss "bwong". These choices are saved with your other settings, under `[sound]`. retroTerm opens the audio device only when the first sound plays, and pauses it when nothing is playing (the hum keeps it open while it's on). If there's no audio device, it stays silent.
+**Settings → Sound** turns sound effects, key clicks and the CRT hum on or off, sets the volume (Quiet, Medium or Loud) and has a **Test sound** button that plays a degauss "bwong". These choices are saved with your other settings, under `[sound]`. retroTerm opens the audio device only when the first sound plays, and pauses it when nothing is playing (the hum keeps it open while it's on). If there's no audio device, it stays silent.
 
 ## Find and links
 
-Press **Ctrl+Shift+F**, or choose **Find...** in the menu, to search the scrollback. A find bar opens on the bottom row; it moves to the top if the current match is on the bottom row. Results update as you type, starting from the newest output. **Enter** (or ↑) goes to the next older match, and **Shift+Enter** (or ↓) to the next newer one. Searches wrap around at both ends. The bar shows which match you're on and how many there are. Every match on screen is highlighted, and the current one is highlighted brighter. The query is a regular expression. It ignores case unless you type a capital letter. Ctrl+Shift+V pastes into the query. **Esc** closes the bar, jumps back to the live screen and leaves the last match selected, so Ctrl+Shift+C copies it.
+Press **Ctrl+Shift+F**, or choose **Find** in the command palette, to search the scrollback. A find bar opens on the bottom row; it moves to the top if the current match is on the bottom row. Results update as you type, starting from the newest output. **Enter** (or ↑) goes to the next older match, and **Shift+Enter** (or ↓) to the next newer one. Searches wrap around at both ends. The bar shows which match you're on and how many there are. Every match on screen is highlighted, and the current one is highlighted brighter. The query is a regular expression. It ignores case unless you type a capital letter. Ctrl+Shift+V pastes into the query. **Esc** closes the bar, jumps back to the live screen and leaves the last match selected, so Ctrl+Shift+C copies it.
 
 Hold **Ctrl** over a URL to underline it, then **Ctrl+click** to open it in your default browser. In mouse-aware apps, use **Ctrl+Shift+click**. retroTerm recognizes `http(s)://`, `ftp://`, `file://` and `mailto:` links, including links that wrap onto the next line, and leaves trailing punctuation out of the link. It also recognizes links that programs mark with OSC 8 (`ls --hyperlink`, `gcc` diagnostics and similar), even when the visible text isn't a URL. Right-click a link to get **Open link** and **Copy link address** in the menu.
 
@@ -211,15 +211,16 @@ The visual test compares green, amber, white and color captures against the PNGs
 
 * **Selection:** drag to select. Double-click selects a word and triple-click selects a line. Selection follows the screen curvature, so you select what you see.
 * **Mouse-aware apps** (htop, vim `mouse=a`, tmux, etc.) receive clicks, drags, motion and the wheel. retroTerm supports both SGR (1006) and legacy encodings. Hold **Shift** to select text instead.
-* **Menu:** right-click (Shift+right-click in mouse-aware apps), or press Ctrl+Shift+M or the Menu key to open it at the text cursor. It has cascading submenus:
+* **Menu:** right-click (Shift+right-click in mouse-aware apps), or press Ctrl+Shift+M or the Menu key to open it at the text cursor. It has **Presets**, **Settings...**, updates and **Help**. On a link it also offers to open or copy it. Everything else, such as tabs, panes and copying, has a keyboard shortcut and is in the command palette.
+  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, a **Monitors** submenu of real monitors, then your own saved looks. A dot marks the one your settings match. **Save current look...** saves your current settings under a name you type (up to 9 looks). **Rename this look...** and **Delete this look** work on the selected one.
+* **Settings panel:** stays open while you use the terminal. Click the terminal to type there and click the panel to go back to it; a double frame means the panel has the keyboard. Close it with `[x]`, **Close** or Esc. Click to open its submenus:
   * **Phosphor:** green, mint green, amber, white, blue-white, custom or color, with color swatches, and CRT effects on/off. Hue and saturation sliders set the custom phosphor; moving either one switches to it.
   * **Effects:** live sliders for curvature, scanlines, mask, glow, afterglow, convergence, vignette, flicker, noise, hum bar, glass, brightness and burn-in, plus the **Tube**, **Monitor controls**, **Signal**, **Room & glass** and **Text mode** submenus, **Degauss**, animation, warm-up and mode-switch toggles, and a reset. Drag or click a bar, scroll over it, or use ←/→.
-  * **Presets:** Green monochrome, Amber terminal, Paper white, Color TV, Crisp and Heavy retro, a **Monitors** submenu of real monitors, then your own saved looks. A dot marks the one your settings match. **Save current look...** saves your current settings under a name you type (up to 9 looks). **Rename this look...** and **Delete this look** work on the selected one.
   * **View:** text size, fullscreen and the screen saver. In fullscreen there's no bezel and the picture fills the whole screen.
   * **Sound:** sound effects, key clicks, CRT hum, volume and a test sound.
-  * **New window, Save settings, About.** Save settings writes the current look, text size and window size to your config file, keeping your comments. You rarely need it: when you quit, retroTerm writes back anything you changed, so the next launch starts where you left off. Settings you didn't touch, including one-off flags like `--phosphor`, aren't saved.
+  * **Save settings** writes the current look, text size and window size to your config file, keeping your comments. You rarely need it: when you quit, retroTerm writes back anything you changed, so the next launch starts where you left off. Settings you didn't touch, including one-off flags like `--phosphor`, aren't saved.
 
-  Keys: ↑/↓ move, → opens a submenu, ← closes it, Enter or Space activates, Esc closes, and the underlined letter jumps straight to an item.
+  Keys, in both: ↑/↓ move, → opens a submenu, ← closes it, Enter or Space activates, Esc closes, and the underlined letter jumps straight to an item.
 * **Focus reporting** (mode 1004) is supported.
 
 ## Limitations
