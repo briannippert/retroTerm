@@ -22,6 +22,7 @@ pub fn commands() -> impl Iterator<Item = (&'static str, Action)> {
         ("Copy", Copy),
         ("Paste", Paste),
         ("Select all", SelectAll),
+        ("Clear scrollback", ClearScrollback),
         ("Toggle fullscreen", ToggleFullscreen),
         ("Toggle effects", ToggleEffects),
         ("Toggle animation", ToggleAnimate),
@@ -34,9 +35,11 @@ pub fn commands() -> impl Iterator<Item = (&'static str, Action)> {
         ("Copy preset", ExportLook),
         ("Paste preset", ImportLook),
         ("Save look", SaveLook),
+        ("Settings", Settings),
         ("Save settings", SaveSettings),
         ("Toggle sound", ToggleSound),
         ("Check for updates", CheckUpdate),
+        ("Help", Help),
         ("Quit", Quit),
     ]
     .into_iter()

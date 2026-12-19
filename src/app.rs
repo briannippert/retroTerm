@@ -230,6 +230,9 @@ struct State {
     mouse: PhysicalPosition<f64>,
     selecting: bool,
     menu: Option<Menu>,
+    /// The Settings panel. Unlike the menu it stays open while the
+    /// terminal is used, until it is closed.
+    settings: Option<Menu>,
     /// The link the menu was opened on (for Open/Copy link).
     menu_link: Option<String>,
     /// Find bar, while open.
@@ -241,6 +244,8 @@ struct State {
     hover_link: Option<(Match, String)>,
     /// Left button held on a menu slider: dragging adjusts it.
     menu_drag: bool,
+    /// The same for a slider in the Settings panel.
+    settings_drag: bool,
     toast: Option<Toast>,
     /// Where "Save settings" writes.
     config_path: Option<std::path::PathBuf>,
@@ -428,12 +433,14 @@ impl App {
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
             menu: None,
+            settings: None,
             menu_link: None,
             search: None,
             name_prompt: None,
             links: LinkFinder::new(),
             hover_link: None,
             menu_drag: false,
+            settings_drag: false,
             toast: None,
             config_path: self.config_path.clone(),
             saved: Persisted::from_config(&self.cfg),
@@ -859,6 +866,7 @@ impl State {
             || self.bench.is_some()
             || self.toast.is_some()
             || self.menu.as_ref().is_some_and(|m| m.animating(now))
+            || self.settings.as_ref().is_some_and(|m| m.animating(now))
             || self.degauss_at.is_some()
             || self.saver.as_ref().is_some_and(|(s, ..)| s.animated())
             || (self.crt.enabled && self.crt.warm_up && self.warm_at.is_some())
@@ -906,21 +914,7 @@ impl State {
             return;
         }
         if self.menu.is_some() {
-            let key = match &ev.logical_key {
-                Key::Named(NamedKey::Escape) => Some(menu::Key::Escape),
-                Key::Named(NamedKey::ArrowUp) => Some(menu::Key::Up),
-                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
-                    Some(menu::Key::Down)
-                }
-                Key::Named(NamedKey::ArrowLeft) => Some(menu::Key::Left),
-                Key::Named(NamedKey::ArrowRight) => Some(menu::Key::Right),
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => Some(menu::Key::Enter),
-                Key::Named(NamedKey::ContextMenu) => Some(menu::Key::Escape),
-                Key::Character(c) if !m.control_key() && !m.alt_key() && !m.super_key() => {
-                    c.chars().next().map(menu::Key::Char)
-                }
-                _ => None,
-            };
+            let key = menu_key(&ev.logical_key, m);
             let toggle = input::is_hotkey(m) && ev.physical_key == PhysicalKey::Code(KeyCode::KeyM);
             if toggle {
                 self.close_menu();
@@ -945,6 +939,24 @@ impl State {
 
         if self.name_prompt.is_some() {
             self.name_key(ev);
+            return;
+        }
+
+        // Shortcuts still work while the Settings panel has the keyboard.
+        if self.settings.as_ref().is_some_and(Menu::active)
+            && !(m.control_key() || m.alt_key() || m.super_key())
+            && ev.logical_key != Key::Named(NamedKey::ContextMenu)
+            && let Some(key) = menu_key(&ev.logical_key, m)
+        {
+            let metrics = self.menu_metrics();
+            let action = self
+                .settings
+                .as_mut()
+                .and_then(|s| s.key(key, &metrics, Instant::now()));
+            if let Some(action) = action {
+                self.settings_action(action);
+            }
+            self.damage();
             return;
         }
 
@@ -1184,9 +1196,10 @@ impl State {
                 Err(e) => self.toast(format!("Restart failed: {e}")),
             },
             Action::SaveSettings => self.save_settings(),
-            Action::About => {
+            Action::Settings => self.open_settings(),
+            Action::Help => {
                 let metrics = self.menu_metrics();
-                self.menu = Some(Menu::about(self.menu_ctx(), &metrics, Instant::now()));
+                self.menu = Some(Menu::help(self.menu_ctx(), &metrics, Instant::now()));
             }
             Action::CloseMenu => self.close_menu(),
             Action::Find => self.open_search(),
@@ -1288,7 +1301,7 @@ impl State {
                 | Action::Saver(_)
                 | Action::SaverMinutes(_)
         );
-        if !keep_open && !matches!(action, Action::About) {
+        if !keep_open && !matches!(action, Action::Help) {
             self.close_menu();
         }
         self.perform(action);
@@ -1823,16 +1836,7 @@ impl State {
     }
 
     fn menu_ctx(&self) -> MenuContext {
-        let has_selection = self
-            .session()
-            .term
-            .lock()
-            .selection
-            .as_ref()
-            .is_some_and(|s| !s.is_empty());
         MenuContext {
-            has_selection,
-            can_paste: self.clipboard.is_some(),
             fullscreen: self.window.fullscreen().is_some(),
             crt: self.crt.clone(),
             link: self.menu_link.clone(),
@@ -1877,6 +1881,101 @@ impl State {
         if let Some(menu) = self.menu.as_mut() {
             menu.key(menu::Key::Down, &metrics, Instant::now());
         }
+    }
+
+    /// Show the Settings panel, or give it the keyboard if it's open.
+    fn open_settings(&mut self) {
+        let metrics = self.menu_metrics();
+        let ctx = self.menu_ctx();
+        match self.settings.as_mut() {
+            Some(settings) => {
+                settings.set_active(true);
+                settings.key(menu::Key::Down, &metrics, Instant::now());
+            }
+            None => self.settings = Some(Menu::settings(ctx, &metrics, Instant::now())),
+        }
+        self.damage();
+    }
+
+    /// Run an action chosen in the Settings panel, which stays open.
+    fn settings_action(&mut self, action: Action) {
+        if action == Action::CloseMenu {
+            self.settings = None;
+            self.settings_drag = false;
+            self.damage();
+        } else {
+            self.perform(action);
+        }
+    }
+
+    fn mouse_over_settings(&self) -> bool {
+        let (x, y) = self.mouse_tex_px();
+        self.settings
+            .as_ref()
+            .is_some_and(|s| s.contains(x, y, &self.menu_metrics()))
+    }
+
+    /// A mouse button while the Settings panel is open. Returns true if the
+    /// panel took it; a click elsewhere gives the keyboard back to the
+    /// terminal and goes on to it.
+    fn settings_mouse_button(&mut self, button: MouseButton, pressed: bool) -> bool {
+        if !pressed {
+            // Its release is swallowed like any other click's.
+            self.settings_drag = false;
+            return false;
+        }
+        let over = self.mouse_over_settings();
+        let (x, y) = self.mouse_tex_px();
+        let metrics = self.menu_metrics();
+        let Some(settings) = self.settings.as_mut() else {
+            return false;
+        };
+        if settings.active() != over {
+            settings.set_active(over);
+            self.damage();
+        }
+        if !over {
+            return false;
+        }
+        self.swallow_release = true;
+        if button == MouseButton::Left
+            && let Some(settings) = self.settings.as_mut()
+            && let Click::Action(action) = settings.click(x, y, &metrics, Instant::now())
+        {
+            self.settings_drag = matches!(action, Action::SetParam(..));
+            self.settings_action(action);
+        }
+        self.damage();
+        true
+    }
+
+    /// Returns true if the mouse is on the Settings panel, or dragging one of
+    /// its sliders, and not busy in the terminal.
+    fn settings_mouse_move(&mut self) -> bool {
+        if self.selecting || self.held_button.is_some() {
+            return false;
+        }
+        let over = self.mouse_over_settings();
+        if !over && !self.settings_drag {
+            return false;
+        }
+        self.set_hover_link(None);
+        let (x, y) = self.mouse_tex_px();
+        let metrics = self.menu_metrics();
+        let Some(settings) = self.settings.as_mut() else {
+            return false;
+        };
+        let mut changed = settings.hover(x, y, &metrics, Instant::now());
+        if self.settings_drag
+            && let Some(action) = settings.drag(x, y, &metrics)
+        {
+            self.settings_action(action);
+            changed = true;
+        }
+        if changed {
+            self.damage();
+        }
+        true
     }
 
     fn close_menu(&mut self) {
@@ -2059,6 +2158,9 @@ impl State {
             self.menu_mouse_button(button, state);
             return;
         }
+        if self.settings_mouse_button(button, pressed) {
+            return;
+        }
         if self.swallow_release && pressed {
             self.swallow_release = false;
         }
@@ -2174,6 +2276,9 @@ impl State {
         if self.picker.is_some() {
             return;
         }
+        if self.settings_mouse_move() {
+            return;
+        }
         if self.held_button.is_none() && !self.selecting && self.mouse_over_partner().is_some() {
             self.set_hover_link(None);
             return;
@@ -2235,6 +2340,23 @@ impl State {
                 .and_then(|m| m.wheel(x, y, steps, &metrics));
             if let Some(action) = action {
                 self.menu_action(action);
+            }
+            self.damage();
+            return;
+        }
+        if self.mouse_over_settings() {
+            let steps = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
+                MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
+            };
+            let (x, y) = self.mouse_tex_px();
+            let metrics = self.menu_metrics();
+            let action = self
+                .settings
+                .as_mut()
+                .and_then(|s| s.wheel(x, y, steps, &metrics));
+            if let Some(action) = action {
+                self.settings_action(action);
             }
             self.damage();
             return;
@@ -2542,12 +2664,23 @@ impl State {
             self.toast = None;
         }
         let mut swatches = Vec::new();
-        if self.menu.is_some() || self.toast.is_some() {
+        if self.menu.is_some() || self.settings.is_some() || self.toast.is_some() {
             let metrics = self.menu_metrics();
+            // Anything can change under the open panel: shortcuts, the
+            // config file, the window size.
+            if self.settings.is_some() {
+                let ctx = self.menu_ctx();
+                if let Some(settings) = self.settings.as_mut() {
+                    settings.refresh(ctx, &metrics);
+                }
+            }
             let menu_px = self.menu_px();
             let mut panels: Vec<&menu::Panel> = Vec::new();
+            if let Some(settings) = &self.settings {
+                panels.extend(settings.draw_order(&metrics));
+            }
             if let Some(menu) = &self.menu {
-                panels.extend(menu.panels.iter());
+                panels.extend(menu.draw_order(&metrics));
             }
             if let Some(t) = &self.toast {
                 panels.push(&t.panel);
@@ -2635,6 +2768,7 @@ impl State {
         // Menus, toasts, savers, burn-in and a running match count change
         // on their own. Everything else goes through `damage`.
         let dynamic = self.menu.is_some()
+            || self.settings.is_some()
             || self.toast.is_some()
             || self.saver.is_some()
             || (self.crt.enabled && self.crt.burn_in > 0.0)
@@ -3069,6 +3203,22 @@ impl ApplicationHandler<UserEvent> for App {
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
         }
+    }
+}
+
+/// The menu key for a key press, if it has one.
+fn menu_key(key: &Key, m: ModifiersState) -> Option<menu::Key> {
+    match key {
+        Key::Named(NamedKey::Escape | NamedKey::ContextMenu) => Some(menu::Key::Escape),
+        Key::Named(NamedKey::ArrowUp) => Some(menu::Key::Up),
+        Key::Named(NamedKey::ArrowDown | NamedKey::Tab) => Some(menu::Key::Down),
+        Key::Named(NamedKey::ArrowLeft) => Some(menu::Key::Left),
+        Key::Named(NamedKey::ArrowRight) => Some(menu::Key::Right),
+        Key::Named(NamedKey::Enter | NamedKey::Space) => Some(menu::Key::Enter),
+        Key::Character(c) if !m.control_key() && !m.alt_key() && !m.super_key() => {
+            c.chars().next().map(menu::Key::Char)
+        }
+        _ => None,
     }
 }
 

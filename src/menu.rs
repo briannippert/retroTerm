@@ -55,7 +55,9 @@ pub enum Action {
     SelectTab(usize),
     NewWindow,
     SaveSettings,
-    About,
+    /// Open the Settings panel, which stays open until it is closed.
+    Settings,
+    Help,
     CloseMenu,
     Quit,
     Find,
@@ -108,6 +110,7 @@ pub const VOLUMES: [(&str, f32); 3] = [("Quiet", 0.25), ("Medium", 0.5), ("Loud"
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelId {
     Root,
+    Settings,
     Phosphor,
     Effects,
     Tube,
@@ -120,7 +123,7 @@ pub enum PanelId {
     View,
     Sound,
     Saver,
-    About,
+    Help,
     Toast,
 }
 
@@ -181,8 +184,6 @@ impl Item {
 /// Live state the menu reflects (checks, radios, slider values).
 #[derive(Clone)]
 pub struct MenuContext {
-    pub has_selection: bool,
-    pub can_paste: bool,
     pub fullscreen: bool,
     pub crt: CrtConfig,
     /// The menu was opened on a link: offer Open / Copy link.
@@ -280,7 +281,7 @@ fn with_swatch(item: Item, s: Swatch) -> Item {
     }
 }
 
-/// A line of the About panel's key list.
+/// A line of the Help panel's key list.
 fn keys(keys: &str, what: &str) -> Item {
     Item::Text(format!("{keys:<22}{what}"))
 }
@@ -301,44 +302,40 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                     ]
                 })
                 .chain([
-                    with_enabled(action("Copy", hk!("C"), Action::Copy), ctx.has_selection),
-                    with_enabled(action("Paste", hk!("V"), Action::Paste), ctx.can_paste),
-                    action("Select all", "", Action::SelectAll),
-                    action("Find...", hk!("F"), Action::Find),
-                    action("Clear scrollback", "", Action::ClearScrollback),
-                    Item::Separator,
-                    Item::Submenu {
-                        label: "Phosphor",
-                        id: PanelId::Phosphor,
-                    },
-                    Item::Submenu {
-                        label: "Effects",
-                        id: PanelId::Effects,
-                    },
                     Item::Submenu {
                         label: "Presets",
                         id: PanelId::Presets,
                     },
-                    Item::Submenu {
-                        label: "View",
-                        id: PanelId::View,
-                    },
-                    Item::Submenu {
-                        label: "Sound",
-                        id: PanelId::Sound,
-                    },
+                    action("Settings...", "", Action::Settings),
                     Item::Separator,
-                    action("Commands...", hk!("K"), Action::Palette),
-                    action("Split panes", hk!("L"), Action::Split),
-                    action("New tab", hk!("T"), Action::NewTab),
-                    action("Close tab", hk!("W"), Action::CloseTab),
-                    action("New window", "", Action::NewWindow),
-                    action("Save settings", "", Action::SaveSettings),
                     update_item(&ctx.update),
-                    action("About retroTerm", "", Action::About),
-                    action("Quit", "", Action::Quit),
+                    action("Help", "", Action::Help),
                 ])
                 .collect(),
+        ),
+        PanelId::Settings => (
+            "Settings".into(),
+            vec![
+                Item::Submenu {
+                    label: "Phosphor",
+                    id: PanelId::Phosphor,
+                },
+                Item::Submenu {
+                    label: "Effects",
+                    id: PanelId::Effects,
+                },
+                Item::Submenu {
+                    label: "View",
+                    id: PanelId::View,
+                },
+                Item::Submenu {
+                    label: "Sound",
+                    id: PanelId::Sound,
+                },
+                Item::Separator,
+                action("Save settings", "", Action::SaveSettings),
+                action("Close", "", Action::CloseMenu),
+            ],
         ),
         PanelId::Phosphor => {
             let mut items: Vec<Item> = Phosphor::ALL
@@ -682,14 +679,17 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 },
             ],
         ),
-        PanelId::About => (
-            "About".into(),
+        PanelId::Help => (
+            "Help".into(),
             vec![
                 Item::Text(format!("retroTerm {}", env!("CARGO_PKG_VERSION"))),
                 Item::Text("A terminal emulator in a CRT.".into()),
                 Item::Separator,
                 Item::Text(format!("Right-click, {:<12}Menu", hk!("M"))),
+                keys(hk!("K"), "All commands"),
                 keys(hk!("C / V"), "Copy / paste"),
+                keys(hk!("T / W"), "New / close tab"),
+                keys(hk!("L"), "Split panes"),
                 keys(hk!("P"), "Next phosphor"),
                 keys(hk!("E"), "Effects on/off"),
                 keys(hk!("= - 0"), "Text size"),
@@ -712,6 +712,8 @@ const MARK_W: usize = 2;
 const GAP: usize = 3;
 pub const BAR_W: usize = 10;
 const VALUE_W: usize = 6;
+/// At the right end of the Settings panel's title row.
+const CLOSE_BOX: &str = "[x]";
 
 /// Width of the slider label column (longest slider label).
 fn slider_label_w() -> usize {
@@ -757,6 +759,8 @@ pub struct Panel {
     /// Accelerator per item: index of the underlined char in the label.
     pub accel: Vec<Option<(usize, char)>>,
     pub opened_at: Instant,
+    /// Has the keyboard: drawn with a double frame, otherwise a single one.
+    pub active: bool,
 }
 
 const REVEAL: Duration = Duration::from_millis(90);
@@ -774,6 +778,7 @@ impl Panel {
             hover: None,
             accel,
             opened_at: now,
+            active: true,
         };
         p.width = p.compute_width();
         p
@@ -909,17 +914,27 @@ impl Panel {
         let w = self.width;
         let inner = w - 2;
         let mut out = Vec::new();
-        let title = if self.title.is_empty() {
-            "═".repeat(inner)
+        // Like Turbo Vision's windows: double frame when active, else single.
+        let [tl, tr, bl, br, side, line, left, right] = if self.active {
+            ["╔", "╗", "╚", "╝", "║", "═", "╟", "╢"]
         } else {
-            let t = format!("═ {} ", self.title);
-            let rest = inner.saturating_sub(t.chars().count());
-            format!("{t}{}", "═".repeat(rest))
+            ["┌", "┐", "└", "┘", "│", "─", "├", "┤"]
         };
+        let close = if self.id == PanelId::Settings {
+            CLOSE_BOX
+        } else {
+            ""
+        };
+        let title = if self.title.is_empty() {
+            String::new()
+        } else {
+            format!("{line} {} ", self.title)
+        };
+        let rest = inner.saturating_sub(title.chars().count() + close.len());
         out.push(DrawCmd::Text {
             col: 0,
             row: 0,
-            text: format!("╔{title}╗"),
+            text: format!("{tl}{title}{}{close}{tr}", line.repeat(rest)),
             ink: Ink::Frame,
         });
 
@@ -929,7 +944,7 @@ impl Panel {
                 out.push(DrawCmd::Text {
                     col: 0,
                     row,
-                    text: format!("╟{}╢", "─".repeat(inner)),
+                    text: format!("{left}{}{right}", "─".repeat(inner)),
                     ink: Ink::Frame,
                 });
                 continue;
@@ -937,13 +952,13 @@ impl Panel {
             out.push(DrawCmd::Text {
                 col: 0,
                 row,
-                text: "║".into(),
+                text: side.into(),
                 ink: Ink::Frame,
             });
             out.push(DrawCmd::Text {
                 col: w - 1,
                 row,
-                text: "║".into(),
+                text: side.into(),
                 ink: Ink::Frame,
             });
             let hovered = self.hover == Some(i);
@@ -1066,7 +1081,7 @@ impl Panel {
         out.push(DrawCmd::Text {
             col: 0,
             row: h - 1,
-            text: format!("╚{}╝", "═".repeat(inner)),
+            text: format!("{bl}{}{br}", line.repeat(inner)),
             ink: Ink::Frame,
         });
         out
@@ -1162,6 +1177,9 @@ pub enum Click {
 /// The open menu: the root panel plus the chain of open submenus.
 pub struct Menu {
     pub panels: Vec<Panel>,
+    /// The Settings panel: stays put while the mouse is elsewhere, so
+    /// submenus open on a click and only highlights follow the mouse.
+    pinned: bool,
     ctx: MenuContext,
 }
 
@@ -1172,22 +1190,67 @@ impl Menu {
         place(&mut root, at.0, at.1, m);
         Menu {
             panels: vec![root],
+            pinned: false,
             ctx,
         }
     }
 
-    /// A lone About box centered in the bounds.
-    pub fn about(ctx: MenuContext, m: &Metrics, now: Instant) -> Self {
-        let (title, items) = build(PanelId::About, &ctx);
-        let mut p = Panel::new(PanelId::About, title, items, now);
+    /// A lone Help box centered in the bounds.
+    pub fn help(ctx: MenuContext, m: &Metrics, now: Instant) -> Self {
+        let (title, items) = build(PanelId::Help, &ctx);
+        let mut p = Panel::new(PanelId::Help, title, items, now);
         let (w, h) = p.size_px(m);
         let [x0, y0, x1, y1] = m.bounds;
         place(&mut p, (x0 + x1 - w) / 2.0, (y0 + y1 - h) / 2.0, m);
         p.move_hover(1);
         Menu {
             panels: vec![p],
+            pinned: false,
             ctx,
         }
+    }
+
+    /// The Settings panel, in the top-right corner.
+    pub fn settings(ctx: MenuContext, m: &Metrics, now: Instant) -> Self {
+        let (title, items) = build(PanelId::Settings, &ctx);
+        let mut p = Panel::new(PanelId::Settings, title, items, now);
+        place(&mut p, m.bounds[2], m.bounds[1], m);
+        p.move_hover(1);
+        Menu {
+            panels: vec![p],
+            pinned: true,
+            ctx,
+        }
+    }
+
+    /// Whether the panels have the keyboard.
+    pub fn active(&self) -> bool {
+        self.top().active
+    }
+
+    pub fn set_active(&mut self, on: bool) {
+        for p in &mut self.panels {
+            p.active = on;
+            if !on {
+                p.hover = None;
+            }
+        }
+    }
+
+    /// The panels from back to front. One that opened to the left goes behind
+    /// its parent, so its shadow doesn't darken the parent's text.
+    pub fn draw_order(&self, m: &Metrics) -> Vec<&Panel> {
+        let mut order: Vec<usize> = Vec::new();
+        for (i, p) in self.panels.iter().enumerate() {
+            let beside = i > 0 && p.x + p.size_px(m).0 <= self.panels[i - 1].x + m.cell_w;
+            let at = order.iter().position(|&k| beside && k + 1 == i);
+            order.insert(at.unwrap_or(order.len()), i);
+        }
+        order.into_iter().map(|i| &self.panels[i]).collect()
+    }
+
+    pub fn contains(&self, x: f32, y: f32, m: &Metrics) -> bool {
+        self.panel_at(x, y, m).is_some()
     }
 
     pub fn top(&self) -> &Panel {
@@ -1233,10 +1296,15 @@ impl Menu {
         let p = &self.panels[parent];
         let (pw, _) = p.size_px(m);
         let (cw, _) = child.size_px(m);
-        let mut x = p.x + pw - m.cell_w;
-        if x + cw > m.bounds[2] {
-            x = p.x - cw + m.cell_w;
-        }
+        let (right, left) = (p.x + pw - m.cell_w, p.x - cw + m.cell_w);
+        // Once a submenu has gone left, keep going, so it doesn't cover
+        // the panel it came from.
+        let leftward = parent > 0 && p.x < self.panels[parent - 1].x && left >= m.bounds[0];
+        let x = if leftward || right + cw > m.bounds[2] {
+            left
+        } else {
+            right
+        };
         let y = p.y + item as f32 * m.cell_h;
         place(&mut child, x, y, m);
         if hover_first {
@@ -1260,6 +1328,9 @@ impl Menu {
         let item = self.panels[k].item_at(x, y, m);
         let mut changed = self.panels[k].hover != item;
         self.panels[k].hover = item;
+        if self.pinned {
+            return changed;
+        }
         let child_open_for = self.panels.get(k + 1).map(|c| c.id);
         match item.map(|i| self.panels[k].items[i].clone()) {
             // Still on the item that owns the open child: keep it.
@@ -1282,6 +1353,11 @@ impl Menu {
         let Some(k) = self.panel_at(x, y, m) else {
             return Click::Outside;
         };
+        let p = &self.panels[k];
+        let close_x = p.x + (p.width - 1 - CLOSE_BOX.len()) as f32 * m.cell_w;
+        if p.id == PanelId::Settings && y < p.y + m.cell_h && x >= close_x {
+            return Click::Action(Action::CloseMenu);
+        }
         let Some(i) = self.panels[k].item_at(x, y, m) else {
             return Click::Consumed;
         };
@@ -1404,36 +1480,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_offers_find_and_link_items_only_on_links() {
-        let has = |items: &[Item], a: Action| {
+    fn root_is_short_and_offers_link_items_only_on_links() {
+        let labels = |ctx: &MenuContext| -> Vec<String> {
+            let (_, items) = build(PanelId::Root, ctx);
             items
                 .iter()
-                .any(|i| matches!(i, Item::Action { action, .. } if *action == a))
+                .filter_map(|i| i.label().map(String::from))
+                .collect()
         };
-        let (_, plain) = build(PanelId::Root, &ctx());
-        assert!(has(&plain, Action::Find));
-        assert!(!has(&plain, Action::OpenLink) && !has(&plain, Action::CopyLink));
-
+        let plain = ["Presets", "Settings...", "Check for updates", "Help"];
+        assert_eq!(labels(&ctx()), plain);
         let on_link = MenuContext {
             link: Some("https://example.com".into()),
             ..ctx()
         };
-        let (_, items) = build(PanelId::Root, &on_link);
-        assert!(matches!(
-            &items[0],
-            Item::Action {
-                action: Action::OpenLink,
-                ..
-            }
-        ));
-        assert!(has(&items, Action::CopyLink) && has(&items, Action::Find));
-        assert_eq!(items.len(), plain.len() + 3);
+        let items = labels(&on_link);
+        assert_eq!(items[..2], ["Open link", "Copy link address"]);
+        assert_eq!(items[2..], plain);
     }
 
     fn ctx() -> MenuContext {
         MenuContext {
-            has_selection: false,
-            can_paste: true,
             fullscreen: false,
             fast_display: true,
             update: UpdateStatus::Idle,
@@ -1478,8 +1545,9 @@ mod tests {
         line.into_iter().collect()
     }
 
-    const PANELS: [PanelId; 10] = [
+    const PANELS: [PanelId; 11] = [
         PanelId::Root,
+        PanelId::Settings,
         PanelId::Phosphor,
         PanelId::Effects,
         PanelId::Presets,
@@ -1488,7 +1556,7 @@ mod tests {
         PanelId::Sound,
         PanelId::Saver,
         PanelId::Tube,
-        PanelId::About,
+        PanelId::Help,
     ];
 
     #[test]
@@ -1585,36 +1653,75 @@ mod tests {
     fn hover_opens_and_closes_submenus() {
         let now = Instant::now();
         let mut menu = Menu::open(ctx(), (100.0, 100.0), &M, now);
-        let root = &menu.panels[0];
-        let effects = root
-            .items
-            .iter()
-            .position(|i| {
-                matches!(
-                    i,
-                    Item::Submenu {
-                        id: PanelId::Effects,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        let (x, y) = at(root, effects);
+        let (x, y) = at(&menu.panels[0], 0);
         assert!(menu.hover(x, y, &M, now));
         assert_eq!(menu.panels.len(), 2);
-        assert_eq!(menu.panels[1].id, PanelId::Effects);
+        assert_eq!(menu.panels[1].id, PanelId::Presets);
         assert!(menu.panels[1].x > menu.panels[0].x);
         // Moving to a plain item closes it again.
-        let (x, y) = at(&menu.panels[0], 2);
+        let (x, y) = at(&menu.panels[0], 1);
         menu.hover(x, y, &M, now);
         assert_eq!(menu.panels.len(), 1);
+    }
+
+    #[test]
+    fn settings_submenus_open_on_click_and_stay() {
+        let now = Instant::now();
+        let mut s = Menu::settings(ctx(), &M, now);
+        let (phosphor, effects) = (at(&s.panels[0], 0), at(&s.panels[0], 1));
+        s.hover(effects.0, effects.1, &M, now);
+        assert_eq!(s.panels.len(), 1);
+        assert_eq!(s.click(effects.0, effects.1, &M, now), Click::Consumed);
+        assert_eq!(s.top().id, PanelId::Effects);
+        s.hover(phosphor.0, phosphor.1, &M, now);
+        assert_eq!(s.top().id, PanelId::Effects);
+        s.click(phosphor.0, phosphor.1, &M, now);
+        assert_eq!(s.top().id, PanelId::Phosphor);
+        // Clicking elsewhere only takes the keyboard away.
+        assert_eq!(s.click(5.0, 800.0, &M, now), Click::Outside);
+        s.set_active(false);
+        assert_eq!((s.panels.len(), s.active()), (2, false));
+        assert!(row_text(&s.panels[0], 0).starts_with('┌'));
+        s.refresh(ctx(), &M);
+        assert!(!s.active());
+    }
+
+    #[test]
+    fn settings_close_box_closes() {
+        let now = Instant::now();
+        let mut s = Menu::settings(ctx(), &M, now);
+        let p = &s.panels[0];
+        assert!(row_text(p, 0).ends_with("[x]╗"));
+        let y = p.y + 0.5 * M.cell_h;
+        let (box_x, title_x) = (p.x + (p.width as f32 - 2.5) * M.cell_w, p.x + M.cell_w);
+        assert_eq!(s.click(title_x, y, &M, now), Click::Consumed);
+        assert_eq!(s.click(box_x, y, &M, now), Click::Action(Action::CloseMenu));
+    }
+
+    #[test]
+    fn nested_settings_do_not_cover_each_other() {
+        let now = Instant::now();
+        let mut s = Menu::settings(ctx(), &M, now);
+        s.key(Key::Char('e'), &M, now);
+        while !matches!(
+            s.top().hover.map(|i| &s.top().items[i]),
+            Some(Item::Submenu { .. })
+        ) {
+            s.key(Key::Down, &M, now);
+        }
+        s.key(Key::Enter, &M, now);
+        assert_eq!(s.panels.len(), 3);
+        for pair in s.panels.windows(2) {
+            let (w, _) = pair[1].size_px(&M);
+            assert!(pair[1].x + w <= pair[0].x + M.cell_w);
+        }
     }
 
     #[test]
     fn submenu_flips_left_near_the_edge() {
         let now = Instant::now();
         let mut menu = Menu::open(ctx(), (1590.0, 100.0), &M, now);
-        menu.key(Key::Char('e'), &M, now);
+        menu.key(Key::Char('p'), &M, now);
         assert_eq!(menu.panels.len(), 2);
         assert!(menu.panels[1].x < menu.panels[0].x);
         let (w, _) = menu.panels[1].size_px(&M);
@@ -1625,30 +1732,16 @@ mod tests {
     fn keyboard_navigation() {
         let now = Instant::now();
         let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
-        // Copy is disabled, so Down lands on Paste.
         menu.key(Key::Down, &M, now);
-        assert_eq!(menu.key(Key::Enter, &M, now), Some(Action::Paste));
-        // Phosphor's accelerator opens it with the first item highlighted.
-        let phos = menu.panels[0]
-            .items
-            .iter()
-            .position(|i| {
-                matches!(
-                    i,
-                    Item::Submenu {
-                        id: PanelId::Phosphor,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        let (_, c) = menu.panels[0].accel[phos].unwrap();
-        menu.key(Key::Char(c), &M, now);
+        menu.key(Key::Down, &M, now);
+        assert_eq!(menu.key(Key::Enter, &M, now), Some(Action::Settings));
+        // Presets' accelerator opens it with the first item highlighted.
+        menu.key(Key::Char('p'), &M, now);
         assert_eq!(menu.panels.len(), 2);
         assert_eq!(menu.panels[1].hover, Some(0));
         assert_eq!(
             menu.key(Key::Enter, &M, now),
-            Some(Action::Phosphor(Phosphor::Green))
+            Some(Action::Preset(Preset::ALL[0]))
         );
         menu.key(Key::Left, &M, now);
         assert_eq!(menu.panels.len(), 1);
@@ -1658,7 +1751,7 @@ mod tests {
     #[test]
     fn sliders_step_click_and_wheel() {
         let now = Instant::now();
-        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        let mut menu = Menu::settings(ctx(), &M, now);
         menu.key(Key::Char('e'), &M, now);
         assert_eq!(menu.top().id, PanelId::Effects);
         // First slider (Curvature) is highlighted on open.
@@ -1690,7 +1783,7 @@ mod tests {
     #[test]
     fn drag_only_moves_sliders() {
         let now = Instant::now();
-        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        let mut menu = Menu::settings(ctx(), &M, now);
         menu.key(Key::Char('e'), &M, now);
         let eff = menu.top();
         let (start, _) = eff.slider_bar();
@@ -1735,7 +1828,7 @@ mod tests {
     #[test]
     fn refresh_updates_values() {
         let now = Instant::now();
-        let mut menu = Menu::open(ctx(), (0.0, 0.0), &M, now);
+        let mut menu = Menu::settings(ctx(), &M, now);
         menu.key(Key::Char('e'), &M, now);
         let mut c = ctx();
         c.crt.scanlines = 1.0;
@@ -1745,11 +1838,11 @@ mod tests {
     }
 
     #[test]
-    fn about_and_toast_fit_in_bounds() {
+    fn help_and_toast_fit_in_bounds() {
         let now = Instant::now();
-        let about = Menu::about(ctx(), &M, now);
-        assert_eq!(about.top().id, PanelId::About);
-        let hovered = about.top().hover.map(|i| &about.top().items[i]);
+        let help = Menu::help(ctx(), &M, now);
+        assert_eq!(help.top().id, PanelId::Help);
+        let hovered = help.top().hover.map(|i| &help.top().items[i]);
         assert!(matches!(
             hovered,
             Some(Item::Action {
