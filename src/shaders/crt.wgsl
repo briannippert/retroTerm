@@ -264,8 +264,21 @@ fn out_linear(c: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(linear_to_srgb(c), 1.0);
 }
 
+struct CrtIn {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    // The same for every pixel, so it's worked out once per vertex.
+    @location(1) @interpolate(flat) apl: f32,
+};
+
+@vertex
+fn vs_crt(@builtin(vertex_index) i: u32) -> CrtIn {
+    let v = fullscreen(i);
+    return CrtIn(v.pos, v.uv, picture_level());
+}
+
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: CrtIn) -> @location(0) vec4<f32> {
     let res = u.a.xy;
     let time = u.a.z;
     let mono = u.d.w > 0.5;
@@ -290,7 +303,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var t = crt_map(in.uv);
     // High-voltage sag: a bright picture grows a little. A cold tube's
     // picture starts a little small too, and grows as it warms up.
-    let apl = picture_level();
+    let apl = in.apl;
     let cold = 1.0 - u.l.x;
     t = (t - 0.5) * (1.0 - 0.006 * apl + 0.015 * cold) + 0.5;
     // Mode switch: the picture blanks, then rolls and tears while the
@@ -309,7 +322,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     if (dg > 0.0) {
-        let wob = vec2<f32>(sin(t.y * 23.0 + time * 47.0), sin(t.x * 17.0 + time * 39.0));
+        // Drive displacement from the coil clock, independent of frame rate.
+        let phase = u.g.w * TAU * 7.0;
+        let wob = vec2<f32>(sin(t.y * 23.0 + phase), sin(t.x * 17.0 + phase * 0.89));
+        let angle = 0.025 * dg * sin(phase);
+        t += vec2<f32>(0.5 - t.y, t.x - 0.5) * angle;
         let breathe = 1.0 + 0.02 * dg * sin(u.g.w * TAU * 7.0);
         t = (t - 0.5) * breathe + 0.5 + wob * 0.006 * dg;
     }
@@ -348,6 +365,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // the picture's luminance.
     let dd = tp * 2.0 - 1.0;
     // A cold tube is a little soft and misconverged.
+    // Vertical hold settles during the first moments of a cold start.
+    p.y += cold * cold * cold * sin(time * 18.0) * hdpi * 1.25;
     let conv = u.c.x + cold * 1.2 * hdpi;
     var col: vec3<f32>;
     if (mono) {
