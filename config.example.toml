@@ -76,6 +76,7 @@ pincushion = 0       #   bowed sides,
 trapezoid = 0        #   and a top narrower or wider than the bottom
 warm_up = true       # after power-on, the picture brightens, sharpens and settles over ~15 s
 mode_switch = true   # text size, fullscreen and window size changes click a relay and re-sync the picture
+cursor_glow = true   # false saves power: the blinking cursor loses its glow and afterglow
 
 # Saved looks (Presets → Save current look) appear as:
 # [[look]]

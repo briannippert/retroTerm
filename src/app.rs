@@ -162,6 +162,8 @@ struct PictureKey {
     blink: bool,
     /// Glyph atlas generation.
     atlas: u64,
+    /// The CRT pass draws the cursor.
+    overlay: bool,
 }
 
 #[derive(Default)]
@@ -177,7 +179,9 @@ impl Picture {
     fn reusable(&self, now: PictureKey, dynamic: bool) -> bool {
         !dynamic
             && self.key.is_some_and(|k| {
-                k.atlas == now.atlas && (k.blink == now.blink || !self.cells.cursor)
+                k.atlas == now.atlas
+                    && k.overlay == now.overlay
+                    && (k.blink == now.blink || !self.cells.cursor)
             })
     }
 }
@@ -1139,6 +1143,7 @@ impl State {
             Action::ToggleBeamSim => self.crt.beam_sim = !self.crt.beam_sim,
             Action::ToggleWarmUp => self.crt.warm_up = !self.crt.warm_up,
             Action::ToggleModeSwitch => self.crt.mode_switch = !self.crt.mode_switch,
+            Action::ToggleCursorGlow => self.crt.cursor_glow = !self.crt.cursor_glow,
             Action::ToggleComposite => self.crt.composite = !self.crt.composite,
             Action::ToggleWebcam => {
                 self.crt.webcam = !self.crt.webcam;
@@ -1262,6 +1267,7 @@ impl State {
                 | Action::ToggleBeamSim
                 | Action::ToggleWarmUp
                 | Action::ToggleModeSwitch
+                | Action::ToggleCursorGlow
                 | Action::ToggleComposite
                 | Action::ToggleWebcam
                 | Action::TextMode(_)
@@ -2385,6 +2391,7 @@ impl State {
         now: Instant,
         dt: f32,
         blink_on: bool,
+        overlay: bool,
     ) -> (grid::FrameCells, Vec<[f32; 4]>) {
         let (cells, chars) = {
             let term = self.tabs[self.active].session.term.lock();
@@ -2408,6 +2415,7 @@ impl State {
                 CursorStyle {
                     visible: blink_on || !self.focused,
                     focused: self.focused,
+                    overlay,
                 },
                 &marks,
             );
@@ -2431,6 +2439,7 @@ impl State {
                 CursorStyle {
                     visible: true,
                     focused: false,
+                    overlay: false,
                 },
                 &Marks::default(),
             );
@@ -2564,6 +2573,7 @@ impl State {
                 fg: Vec::new(),
                 clear: [0.0, 0.0, 0.0, 1.0],
                 cursor: false,
+                overlay: None,
             };
             grid::draw_chars(
                 glyphs,
@@ -2629,13 +2639,23 @@ impl State {
             || self.saver.is_some()
             || (self.crt.enabled && self.crt.burn_in > 0.0)
             || self.search.as_ref().is_some_and(Search::counting);
+        // Anything that can cover the text must cover the cursor too, so
+        // those frames draw it the normal way.
+        let overlay = !self.crt.cursor_glow
+            && self.crt.enabled
+            && self.focused
+            && !dynamic
+            && self.search.is_none()
+            && self.picker.is_none()
+            && self.name_prompt.is_none();
         let key = PictureKey {
             blink: blink_on || !self.focused,
             atlas: self.renderer.raster.generation,
+            overlay,
         };
         let changed = !self.picture.reusable(key, dynamic);
         if changed {
-            let (cells, swatches) = self.build_cells(now, dt, blink_on);
+            let (cells, swatches) = self.build_cells(now, dt, blink_on, overlay);
             let (w, h) = self.renderer.size();
             self.picture = Picture {
                 level: cells.picture_level(w as f32, h as f32),
@@ -2757,8 +2777,20 @@ impl State {
             k: [c.tilt, c.pincushion, c.trapezoid, c.composite as u32 as f32],
             l: [warm, resync, 0.0, (self.frames % 2) as f32],
             m: [self.room_avg[0], self.room_avg[1], self.room_avg[2], 0.0],
+            cursor: [[0.0; 4]; 5],
             swatch: [[0.0; 4]; MAX_SWATCHES],
         };
+        if let Some(o) = self.picture.cells.overlay.filter(|_| blink_on) {
+            let [r, g, b, _] = o.color;
+            let kind = if o.block { 2.0 } else { 1.0 };
+            uniforms.cursor = [
+                o.rect,
+                [r, g, b, kind],
+                o.fg,
+                o.bg,
+                self.picture.cells.clear,
+            ];
+        }
         for (slot, r) in uniforms.swatch.iter_mut().zip(&self.picture.swatches) {
             *slot = [
                 r[0] / w as f32,
@@ -3065,6 +3097,7 @@ mod tests {
         let key = PictureKey {
             blink: true,
             atlas: 1,
+            overlay: false,
         };
         let off = PictureKey {
             blink: false,
@@ -3076,6 +3109,13 @@ mod tests {
         assert!(p.reusable(key, false));
         assert!(!p.reusable(key, true), "menus and savers always rebuild");
         assert!(!p.reusable(PictureKey { atlas: 2, ..key }, false));
+        assert!(!p.reusable(
+            PictureKey {
+                overlay: true,
+                ..key
+            },
+            false
+        ));
         assert!(p.reusable(off, false), "no cursor to blink");
         p.cells.cursor = true;
         assert!(!p.reusable(off, false), "cursor blinked");

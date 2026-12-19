@@ -36,6 +36,7 @@ pub enum Action {
     ToggleBeamSim,
     ToggleWarmUp,
     ToggleModeSwitch,
+    ToggleCursorGlow,
     ToggleComposite,
     ToggleWebcam,
     TextMode(TextMode),
@@ -424,6 +425,12 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 "",
                 Action::ToggleModeSwitch,
                 Mark::Check(crt.mode_switch),
+            ));
+            items.push(marked(
+                "Cursor glow",
+                "",
+                Action::ToggleCursorGlow,
+                Mark::Check(crt.cursor_glow),
             ));
             items.push(action("Reset to defaults", "", Action::ResetEffects));
             ("Effects".into(), items)
