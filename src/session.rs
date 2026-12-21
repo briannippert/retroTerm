@@ -203,10 +203,10 @@ mod tests {
             .join("\n")
     }
 
-    fn wait_for(mut condition: impl FnMut() -> bool) {
+    fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !condition() {
-            assert!(Instant::now() < deadline, "timed out waiting for terminal");
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -236,8 +236,11 @@ mod tests {
         };
         let first = make(1);
         let second = make(2);
-        first.write("printf 'READY-%s\\n' α\n".as_bytes().to_vec());
-        wait_for(|| text(&first).contains("READY-α"));
+        // The shell writes α (UTF-8 CE B1) from octal escapes: typing it in
+        // would go through the shell's line editor, which on a runner with
+        // no UTF-8 locale (macOS bash) turns high-bit bytes into Meta keys.
+        first.write(b"printf 'READY-\\316\\261\\n'\n".to_vec());
+        wait_for("UTF-8 output", || text(&first).contains("READY-α"));
         assert!(!text(&second).contains("READY-α"));
         first.resize(
             TermSize {
@@ -246,24 +249,30 @@ mod tests {
             },
             (8.0, 16.0),
         );
-        wait_for(|| {
+        wait_for("the resize", || {
             let term = first.term.lock();
             term.columns() == 42 && term.screen_lines() == 12
         });
         first.write(b"stty size\n".to_vec());
-        wait_for(|| text(&first).contains("12 42"));
+        wait_for("stty to see the new size", || {
+            text(&first).contains("12 42")
+        });
         first.write(b"printf '\\033[?1049hALT-SCREEN'\n".to_vec());
-        wait_for(|| {
+        wait_for("the alternate screen", || {
             let alternate = first.term.lock().mode().contains(TermMode::ALT_SCREEN);
             alternate && text(&first).contains("ALT-SCREEN")
         });
         first.write(b"printf '\\033[?1049l'\n".to_vec());
-        wait_for(|| !first.term.lock().mode().contains(TermMode::ALT_SCREEN));
+        wait_for("leaving the alternate screen", || {
+            !first.term.lock().mode().contains(TermMode::ALT_SCREEN)
+        });
         drop(first);
         second.write(b"printf 'SECOND-%s\\n' OK\n".to_vec());
-        wait_for(|| text(&second).contains("SECOND-OK"));
+        wait_for("the second session's output", || {
+            text(&second).contains("SECOND-OK")
+        });
         second.write(b"exit\n".to_vec());
-        wait_for(|| {
+        wait_for("the second session to exit", || {
             rx.try_iter()
                 .any(|event| matches!(event, UserEvent::Term(2, Event::Exit)))
         });
