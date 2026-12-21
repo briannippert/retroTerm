@@ -3211,7 +3211,9 @@ fn menu_key(key: &Key, m: ModifiersState) -> Option<menu::Key> {
     match key {
         Key::Named(NamedKey::Escape | NamedKey::ContextMenu) => Some(menu::Key::Escape),
         Key::Named(NamedKey::ArrowUp) => Some(menu::Key::Up),
-        Key::Named(NamedKey::ArrowDown | NamedKey::Tab) => Some(menu::Key::Down),
+        Key::Named(NamedKey::ArrowDown) => Some(menu::Key::Down),
+        Key::Named(NamedKey::Tab) if m.shift_key() => Some(menu::Key::PrevTab),
+        Key::Named(NamedKey::Tab) => Some(menu::Key::NextTab),
         Key::Named(NamedKey::ArrowLeft) => Some(menu::Key::Left),
         Key::Named(NamedKey::ArrowRight) => Some(menu::Key::Right),
         Key::Named(NamedKey::Enter | NamedKey::Space) => Some(menu::Key::Enter),
