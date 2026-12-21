@@ -3,6 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use super::timing::{GpuTimer, Group};
 use super::{SCENE_FORMAT, sampler_entry, texture_entry, uniform_entry};
 
 /// Menu swatches shown in true color at once: one per phosphor. Must match
@@ -25,6 +26,10 @@ pub struct CrtUniforms {
     pub k: [f32; 4],
     pub l: [f32; 4],
     pub m: [f32; 4],
+    /// Cursor drawn here rather than in the scene: rect (px), color (w: 0
+    /// none, 1 solid, 2 block), then cell text, cell background and clear
+    /// colors (sRGB).
+    pub cursor: [[f32; 4]; 5],
     /// Rects (texture uv x0,y0,x1,y1) shown without mono tint.
     pub swatch: [[f32; 4]; MAX_SWATCHES],
 }
@@ -93,6 +98,57 @@ pub struct PostChain {
     frame: usize,
     /// The glow buffers were cleared and glow is still off.
     glow_cleared: bool,
+    settle: Settle,
+}
+
+/// Everything besides the scene that the persistence and glow passes read.
+#[derive(Clone, Copy, PartialEq)]
+struct GlowKey {
+    /// Time constant, tail weight, on/off and per-channel multipliers.
+    decay: [f32; 6],
+    bloom_spread: f32,
+    glow: bool,
+}
+
+/// Tracks whether the persistence and glow passes still have anything to
+/// do: once the afterglow of the last change has faded, their output stays
+/// the same until the scene or a setting changes.
+#[derive(Default)]
+struct Settle {
+    key: Option<GlowKey>,
+    /// Picture time drawn since the last change, seconds.
+    quiet: f32,
+}
+
+impl Settle {
+    /// Whether this frame needs the passes.
+    fn advance(&mut self, changed: bool, key: GlowKey, dt: f32, fade: f32) -> bool {
+        if changed || self.key != Some(key) {
+            self.key = Some(key);
+            self.quiet = 0.0;
+            return true;
+        }
+        if self.quiet > fade {
+            return false;
+        }
+        self.quiet += dt;
+        true
+    }
+}
+
+/// Seconds until persist.wgsl cuts any afterglow to zero (below 1/2048),
+/// from its decay curve: a fast exponential plus a power-law tail.
+fn fade_secs(p: &PersistUniforms) -> f32 {
+    let [_, tau, tail, on] = p.a;
+    if on < 0.5 {
+        return 0.0;
+    }
+    let slowest = p.b[..3].iter().copied().fold(0.0, f32::max);
+    let tau = (tau * slowest).max(1e-4);
+    // Give each part half of the cutoff.
+    let exponential = 4096f32.ln();
+    let power_law = 3.0 * ((4096.0 * tail).sqrt() - 1.0);
+    tau * exponential.max(power_law)
 }
 
 fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -107,6 +163,7 @@ fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer
 fn pipeline(
     device: &wgpu::Device,
     label: &str,
+    vertex: &str,
     src: &str,
     bgl: &wgpu::BindGroupLayout,
     formats: &[wgpu::TextureFormat],
@@ -141,7 +198,7 @@ fn pipeline(
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers: &[],
         },
@@ -234,15 +291,23 @@ impl PostChain {
             entries: &[
                 texture_entry(0, true),
                 texture_entry(1, true),
-                sampler_entry(2),
+                // The vertex stage reads the halo for the picture level.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: S::VERTEX_FRAGMENT,
+                    ..sampler_entry(2)
+                },
                 uniform_entry(3, S::FRAGMENT),
-                texture_entry(4, true),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: S::VERTEX_FRAGMENT,
+                    ..texture_entry(4, true)
+                },
                 texture_entry(5, true),
             ],
         });
         let persist = pipeline(
             device,
             "persist",
+            "vs_main",
             include_str!("../shaders/persist.wgsl"),
             &persist_bgl,
             &[SCENE_FORMAT, light],
@@ -250,6 +315,7 @@ impl PostChain {
         let blur = pipeline(
             device,
             "blur",
+            "vs_main",
             include_str!("../shaders/blur.wgsl"),
             &blur_bgl,
             &[light],
@@ -257,6 +323,7 @@ impl PostChain {
         let crt = pipeline(
             device,
             "crt",
+            "vs_crt",
             include_str!("../shaders/crt.wgsl"),
             &crt_bgl,
             &[surface_format],
@@ -325,6 +392,7 @@ impl PostChain {
             light,
             frame: 0,
             glow_cleared: false,
+            settle: Settle::default(),
         }
     }
 
@@ -412,6 +480,7 @@ impl PostChain {
         }
         self.size = size;
         self.glow_cleared = false;
+        self.settle = Settle::default();
         self.targets = Self::make_targets(
             device,
             size,
@@ -464,11 +533,55 @@ impl PostChain {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
+        changed: bool,
         persist: &PersistUniforms,
         bloom_spread: f32,
         glow: bool,
         uniforms: &CrtUniforms,
+        timer: Option<&GpuTimer>,
     ) {
+        let time = |g, first, last| timer.and_then(|t| t.writes(g, first, last));
+        queue.write_buffer(&self.ub.crt, 0, bytemuck::bytes_of(uniforms));
+        let key = GlowKey {
+            decay: [
+                persist.a[1],
+                persist.a[2],
+                persist.a[3],
+                persist.b[0],
+                persist.b[1],
+                persist.b[2],
+            ],
+            bloom_spread,
+            glow,
+        };
+        if self
+            .settle
+            .advance(changed, key, persist.a[0], fade_secs(persist))
+        {
+            self.light_passes(queue, encoder, persist, bloom_spread, glow, timer);
+        }
+        let crt_time = time(Group::Crt, true, true);
+        fullscreen_pass(
+            encoder,
+            "crt",
+            output,
+            &self.crt,
+            &self.targets.crt_bg,
+            crt_time,
+        );
+    }
+
+    /// Phosphor persistence, then the glow blurred from its result.
+    fn light_passes(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        persist: &PersistUniforms,
+        bloom_spread: f32,
+        glow: bool,
+        timer: Option<&GpuTimer>,
+    ) {
+        let time = |g, first, last| timer.and_then(|t| t.writes(g, first, last));
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let step = |x: f32, y: f32| bytemuck::cast_slice::<f32, u8>(&[x, y, 0.0, 0.0]).to_vec();
         queue.write_buffer(&self.ub.persist, 0, bytemuck::bytes_of(persist));
@@ -480,7 +593,6 @@ impl PostChain {
         queue.write_buffer(&self.ub.wide_h1, 0, &step(4.0 * k / w, 0.0));
         queue.write_buffer(&self.ub.wide_h2, 0, &step(6.0 * k / w, 0.0));
         queue.write_buffer(&self.ub.wide_v, 0, &step(0.0, 6.0 * k / h));
-        queue.write_buffer(&self.ub.crt, 0, bytemuck::bytes_of(uniforms));
 
         self.frame ^= 1;
         let i = self.frame;
@@ -490,7 +602,7 @@ impl PostChain {
                 label: Some("persist"),
                 color_attachments: &[Some(attachment(&t.state[i])), Some(attachment(&t.display))],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: time(Group::Persist, true, true),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -510,15 +622,15 @@ impl PostChain {
                 ("wide h2", &t.wide_a, &t.wide_h2_bg),
                 ("wide v2", &t.wide_b, &t.wide_v_bg),
             ];
-            for (label, view, bg) in passes {
+            for (k, (label, view, bg)) in passes.into_iter().enumerate() {
                 if glow {
-                    fullscreen_pass(encoder, label, view, &self.blur, bg);
+                    let t = time(Group::Blur, k == 0, k == 5);
+                    fullscreen_pass(encoder, label, view, &self.blur, bg, t);
                 } else {
                     clear_pass(encoder, label, view);
                 }
             }
         }
-        fullscreen_pass(encoder, "crt", output, &self.crt, &t.crt_bg);
     }
 }
 
@@ -551,16 +663,70 @@ fn fullscreen_pass(
     view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind_group: &wgpu::BindGroup,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(attachment(view))],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
     pass.draw(0..3, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn persist(tau: f32, tail: f32, on: bool) -> PersistUniforms {
+        PersistUniforms {
+            a: [1.0 / 60.0, tau, tail, on as u32 as f32],
+            b: [1.0, 0.6, 0.3, 0.0],
+        }
+    }
+
+    #[test]
+    fn afterglow_is_gone_after_fade_secs() {
+        // The curve in persist.wgsl.
+        let decay = |age: f32, tau: f32, tail: f32| {
+            let x = 1.0 + age / (tau * 3.0);
+            (1.0 - tail) * (-age / tau).exp() + tail / (x * x)
+        };
+        for tau in [0.02, 0.07, 0.25, 0.5] {
+            for tail in [0.10, 0.15, 0.25, 0.45] {
+                let t = fade_secs(&persist(tau, tail, true));
+                assert!(decay(t, tau, tail) < 1.0 / 2048.0, "{tau} {tail}");
+                assert!(decay(t * 0.5, tau, tail) > 1.0 / 2048.0, "{tau} {tail}");
+            }
+        }
+        assert_eq!(fade_secs(&persist(0.07, 0.25, false)), 0.0);
+    }
+
+    #[test]
+    fn light_passes_rest_once_settled() {
+        let key = GlowKey {
+            decay: [0.0; 6],
+            bloom_spread: 1.6,
+            glow: true,
+        };
+        let mut s = Settle::default();
+        assert!(s.advance(false, key, 0.1, 0.25), "first frame");
+        for _ in 0..3 {
+            assert!(s.advance(false, key, 0.1, 0.25), "still fading");
+        }
+        assert!(!s.advance(false, key, 0.1, 0.25), "settled");
+        assert!(s.advance(true, key, 0.1, 0.25), "scene changed");
+        for _ in 0..4 {
+            s.advance(false, key, 0.1, 0.25);
+        }
+        let brighter = GlowKey {
+            bloom_spread: 2.0,
+            ..key
+        };
+        assert!(s.advance(false, brighter, 0.1, 0.25), "setting changed");
+    }
 }

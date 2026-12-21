@@ -2,8 +2,10 @@ pub mod atlas;
 mod charsets;
 pub mod crt;
 pub mod grid;
+mod timing;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use winit::window::Window;
@@ -11,6 +13,7 @@ use winit::window::Window;
 use atlas::FontRaster;
 use crt::{CrtUniforms, PersistUniforms, PostChain};
 use grid::{FrameCells, GridPipeline};
+use timing::{GpuTimer, Group};
 
 pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// How much of the window the bezel takes: >1 shrinks the tube face.
@@ -147,13 +150,20 @@ pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 pub struct Renderer {
+    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
     grid: GridPipeline,
     post: PostChain,
     pub raster: FontRaster,
+    bench: bool,
+    /// Per-pass GPU times, while benchmarking.
+    timer: Option<GpuTimer>,
+    /// How long the last `render` sat waiting for the display.
+    pub waited: Duration,
     /// When set, the next presented frame is also written to this PNG.
     pub capture: Option<std::path::PathBuf>,
 }
@@ -164,7 +174,7 @@ impl Renderer {
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let size = window.inner_size();
         let surface = instance
-            .create_surface(window)
+            .create_surface(window.clone())
             .context("creating surface")?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -176,11 +186,16 @@ impl Renderer {
             .await
             .context("no suitable GPU adapter")?;
         log::info!("GPU: {:?}", adapter.get_info());
+        let bench = std::env::var_os("RETROTERM_BENCH").is_some();
+        // Packed-float render targets save bandwidth in the CRT chain.
+        let mut features = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        if bench {
+            features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("retroterm"),
-                // Packed-float render targets save bandwidth in the CRT chain.
-                required_features: adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+                required_features: adapter.features() & features,
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 ..Default::default()
@@ -207,7 +222,7 @@ impl Renderer {
         }
         log::info!("surface format: {:?}", surface_config.format);
         // RETROTERM_BENCH: draw as fast as possible to measure frame time.
-        surface_config.present_mode = if std::env::var_os("RETROTERM_BENCH").is_some() {
+        surface_config.present_mode = if bench {
             wgpu::PresentMode::AutoNoVsync
         } else {
             wgpu::PresentMode::Fifo
@@ -220,7 +235,13 @@ impl Renderer {
 
         let grid = GridPipeline::new(&device);
         let post = PostChain::new(&device, surface_config.format, (w, h));
+        let timer = bench.then(|| GpuTimer::new(&device, &queue)).flatten();
         Ok(Renderer {
+            window,
+            bench,
+            timer,
+            waited: Duration::ZERO,
+            adapter,
             surface,
             device,
             queue,
@@ -257,19 +278,35 @@ impl Renderer {
         self.post.resize(&self.device, (w, h));
     }
 
+    /// Mean GPU time per pass, for the benchmark.
+    pub fn gpu_report(&self) -> Option<String> {
+        self.timer.as_ref().map(GpuTimer::report)
+    }
+
     /// Draw one frame; returns false if no frame could be presented.
+    /// `changed` says whether `cells` differ from the last presented frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         cells: &FrameCells,
+        changed: bool,
         persist: &PersistUniforms,
         bloom_spread: f32,
         glow: bool,
         uniforms: &CrtUniforms,
     ) -> bool {
-        let frame = match self.surface.get_current_texture() {
+        let acquire = Instant::now();
+        let texture = self.surface.get_current_texture();
+        self.waited = acquire.elapsed();
+        let frame = match texture {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                // On X11 a destroyed window can lose its surface before
+                // winit delivers Destroyed. Reconfiguring it panics in wgpu.
+                if !self.adapter.is_surface_supported(&self.surface) {
+                    return false;
+                }
                 log::debug!("surface outdated/lost, reconfiguring");
                 self.surface.configure(&self.device, &self.surface_config);
                 return false;
@@ -280,24 +317,33 @@ impl Renderer {
             }
         };
         let view = frame.texture.create_view(&Default::default());
-        self.grid.upload_atlas(&self.queue, &mut self.raster);
+        if let Some(t) = &mut self.timer {
+            t.begin_frame(&self.device);
+        }
+        let timer = self.timer.as_ref();
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.grid.draw(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            self.post.scene(),
-            self.size(),
-            cells,
-        );
+        if changed {
+            self.grid.upload_atlas(&self.queue, &mut self.raster);
+            self.grid.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                self.post.scene(),
+                self.size(),
+                cells,
+                timer.and_then(|t| t.writes(Group::Grid, true, true)),
+            );
+        }
         self.post.run(
             &self.queue,
             &mut encoder,
             &view,
+            changed,
             persist,
             bloom_spread,
             glow,
             uniforms,
+            timer,
         );
         let readback = self.capture.take().and_then(|path| {
             let fmt = self.surface_config.format;
@@ -315,14 +361,26 @@ impl Renderer {
             }
             Some((path, self.copy_out(&mut encoder, &frame.texture)))
         });
+        if let Some(t) = &self.timer {
+            t.resolve(&mut encoder);
+        }
         self.queue.submit([encoder.finish()]);
+        if let Some(t) = &mut self.timer {
+            t.submitted();
+        }
         if let Some((path, (buffer, padded_row))) = readback {
             match self.save_png(&path, &buffer, padded_row) {
                 Ok(()) => log::info!("screenshot written to {}", path.display()),
                 Err(e) => log::error!("screenshot failed: {e:#}"),
             }
         }
+        let present = Instant::now();
+        if !self.bench {
+            // On Wayland this holds back redraws while the window is hidden.
+            self.window.pre_present_notify();
+        }
         self.queue.present(frame);
+        self.waited += present.elapsed();
         true
     }
 

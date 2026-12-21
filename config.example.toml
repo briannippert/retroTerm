@@ -2,6 +2,15 @@
 # Every field is optional; omitted values use the defaults shown here.
 
 scrollback = 10000
+restore_session = false    # reopen tabs and split on launch, also directories on Linux
+performance = "authentic"  # battery | balanced | authentic | maximum
+
+# Physical shortcuts override built-ins. Use command names from Ctrl+Shift+K.
+# [bindings]
+# "ctrl+alt+k" = "Palette"
+# "ctrl+alt+s" = "Split panes"
+# "ctrl+alt+f" = "Focus other pane"
+# "ctrl+alt+u" = "Unsplit panes"
 
 [font]
 # path = "/usr/share/fonts/pc/Px_IBM_VGA8.ttf"           # primary (pixel fonts look best)
@@ -67,6 +76,7 @@ pincushion = 0       #   bowed sides,
 trapezoid = 0        #   and a top narrower or wider than the bottom
 warm_up = true       # after power-on, the picture brightens, sharpens and settles over ~15 s
 mode_switch = true   # text size, fullscreen and window size changes click a relay and re-sync the picture
+cursor_glow = true   # false saves power: the blinking cursor loses its glow and afterglow
 
 # Saved looks (Presets → Save current look) appear as:
 # [[look]]

@@ -16,6 +16,8 @@ const MAX_COUNT: usize = 1000;
 
 /// Find-bar state for one search session.
 pub struct Search {
+    starts: Vec<Point>,
+    resume: Option<Point>,
     pub query: String,
     regex: Option<RegexSearch>,
     /// The match the view is on.
@@ -29,12 +31,20 @@ pub struct Search {
 impl Search {
     pub fn new() -> Self {
         Search {
+            starts: Vec::new(),
+            resume: None,
             query: String::new(),
             regex: None,
             current: None,
             error: false,
             count: None,
         }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.starts.clear();
+        self.resume = None;
+        self.count = None;
     }
 
     pub fn push(&mut self, c: char) {
@@ -57,6 +67,8 @@ impl Search {
     }
 
     pub fn set_query(&mut self, query: String) {
+        self.starts.clear();
+        self.resume = None;
         self.query = query;
         self.current = None;
         self.count = None;
@@ -89,9 +101,48 @@ impl Search {
         match &self.current {
             Some(m) => {
                 term.scroll_to_point(*m.start());
-                self.count = Some(count(term, regex, m));
+                if self.starts.is_empty() && self.resume.is_none() {
+                    self.resume = Some(Point::new(term.bottommost_line(), term.last_column()));
+                    self.advance_count(term);
+                } else {
+                    self.refresh_index();
+                }
             }
             None => self.count = Some((0, 0)),
+        }
+    }
+
+    pub fn counting(&self) -> bool {
+        self.resume.is_some()
+    }
+
+    /// Bound each pass by complete logical lines, so a wrapped match is
+    /// never counted twice. Release the PTY lock between frames.
+    pub fn advance_count<T>(&mut self, term: &Term<T>) {
+        let (Some(start), Some(regex)) = (self.resume.take(), self.regex.as_mut()) else {
+            return;
+        };
+        let line = (start.line - 511i32).max(term.topmost_line());
+        let end = term.line_search_left(Point::new(line, Column(0)));
+        self.starts.extend(
+            RegexIter::new(start, end, Direction::Left, term, regex)
+                .take(MAX_COUNT - self.starts.len())
+                .map(|m| *m.start()),
+        );
+        if self.starts.len() < MAX_COUNT && end.line > term.topmost_line() {
+            self.resume = Some(Point::new(end.line - 1i32, term.last_column()));
+        }
+        self.refresh_index();
+    }
+
+    fn refresh_index(&mut self) {
+        if let Some(m) = &self.current {
+            let index = self
+                .starts
+                .iter()
+                .position(|p| p == m.start())
+                .map_or(0, |i| i + 1);
+            self.count = Some((index, self.starts.len()));
         }
     }
 
@@ -110,7 +161,9 @@ impl Search {
         }
         match self.count {
             _ if self.query.is_empty() => String::new(),
+            Some((_, n)) if self.counting() => format!("{n}+ matches..."),
             Some((_, 0)) => "no matches".into(),
+            Some((0, n)) if n >= MAX_COUNT => format!("{MAX_COUNT}+ matches"),
             Some((i, n)) if n >= MAX_COUNT => format!("{i} of {MAX_COUNT}+"),
             Some((i, n)) => format!("{i} of {n}"),
             None => String::new(),
@@ -169,21 +222,6 @@ where
         term.selection = Some(sel);
     }
     term.scroll_display(Scroll::Bottom);
-}
-
-/// (index of `current` newest-first, total), capped at MAX_COUNT.
-fn count<T>(term: &Term<T>, regex: &mut RegexSearch, current: &Match) -> (usize, usize) {
-    let start = Point::new(Line(term.screen_lines() as i32 - 1), term.last_column());
-    let end = Point::new(term.topmost_line(), Column(0));
-    let mut index = 0;
-    let mut total = 0;
-    for m in RegexIter::new(start, end, Direction::Left, term, regex).take(MAX_COUNT) {
-        total += 1;
-        if m.start() == current.start() {
-            index = total;
-        }
-    }
-    (index, total)
 }
 
 /// Matches touching the viewport. Mirrors Alacritty's
@@ -306,13 +344,33 @@ mod tests {
             lines,
         };
         let config = Config {
-            scrolling_history: 5000,
+            scrolling_history: 100_000,
             ..Config::default()
         };
         let mut t = Term::new(config, &size, VoidListener);
         let mut p: Processor = Processor::new();
         p.advance(&mut t, text.replace('\n', "\r\n").as_bytes());
         t
+    }
+
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn benchmark_search() {
+        let mut t = term(40, 24, &numbers(100_000));
+        let mut s = Search::new();
+        s.set_query("line [0-9]+7".into());
+        let now = std::time::Instant::now();
+        s.find(&mut t, Direction::Left);
+        eprintln!("first search {:?}", now.elapsed());
+        assert!(s.current.is_some());
+        while s.counting() {
+            s.advance_count(&t);
+        }
+        let now = std::time::Instant::now();
+        for _ in 0..100 {
+            s.find(&mut t, Direction::Left);
+        }
+        eprintln!("100 navigation steps {:?}", now.elapsed());
     }
 
     fn numbers(n: usize) -> String {
@@ -335,6 +393,10 @@ mod tests {
         // Newest first: "line 19" is the newest of line 10..19.
         s.find(&mut t, Direction::Left);
         assert_eq!(text_at(&t, s.current.as_ref().unwrap()), "line 19");
+        assert!(s.counting());
+        while s.counting() {
+            s.advance_count(&t);
+        }
         assert_eq!(s.count, Some((1, 10)));
         assert!(t.grid().display_offset() > 1900, "scrolled to the match");
         assert!(s.visible_matches(&t).contains(s.current.as_ref().unwrap()));
@@ -348,6 +410,22 @@ mod tests {
         assert_eq!(text_at(&t, s.current.as_ref().unwrap()), "line 19");
         s.find(&mut t, Direction::Right);
         assert_eq!(text_at(&t, s.current.as_ref().unwrap()), "line 10");
+    }
+
+    #[test]
+    fn counting_is_bounded_and_invalidated() {
+        let mut t = term(20, 5, &numbers(1500));
+        let mut s = Search::new();
+        s.set_query("line".into());
+        s.find(&mut t, Direction::Left);
+        assert!(s.counting());
+        while s.counting() {
+            s.advance_count(&t);
+        }
+        assert_eq!(s.count, Some((1, MAX_COUNT)));
+        s.invalidate();
+        assert!(s.starts.is_empty());
+        assert!(!s.counting());
     }
 
     #[test]

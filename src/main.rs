@@ -4,6 +4,7 @@
 mod animation;
 mod app;
 mod burn;
+mod commands;
 mod config;
 mod input;
 mod menu;
@@ -49,6 +50,7 @@ HOTKEYS:
     Ctrl+Shift+1..9        Go to tab N
     Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
     Ctrl+Shift+F           Find in scrollback Ctrl+click     Open link
+    Ctrl+Shift+K           Commands           Ctrl+Shift+L   Split panes
     Ctrl+Shift+D           Degauss
 ";
 
@@ -61,6 +63,7 @@ HOTKEYS:
     Cmd+1..9               Go to tab N
     Shift+PgUp/PgDn        Scrollback         F11            Fullscreen
     Cmd+F                  Find in scrollback Cmd+click      Open link
+    Cmd+K                  Commands           Cmd+L          Split panes
     Cmd+D                  Degauss
 ";
 

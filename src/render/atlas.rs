@@ -1,6 +1,7 @@
 //! CPU glyph rasterizer + shelf-packed R8 atlas.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
@@ -61,7 +62,10 @@ pub struct FontRaster {
     /// number of pixel rows scaled up blocky.
     text_mode: TextMode,
     pub pixels: Vec<u8>,
-    pub dirty: bool,
+    /// Pixel rows changed since the last upload.
+    pub dirty: Option<Range<u32>>,
+    /// Counts clears: glyph positions from an earlier generation are stale.
+    pub generation: u64,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -95,7 +99,8 @@ impl FontRaster {
             cache: HashMap::new(),
             text_mode: TextMode::Native,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize],
-            dirty: true,
+            dirty: Some(0..ATLAS_SIZE),
+            generation: 0,
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
@@ -133,7 +138,8 @@ impl FontRaster {
         self.shelf_x = 0;
         self.shelf_y = 0;
         self.shelf_h = 0;
-        self.dirty = true;
+        self.dirty = Some(0..ATLAS_SIZE);
+        self.generation += 1;
     }
 
     pub fn text_mode(&self) -> TextMode {
@@ -347,7 +353,10 @@ impl FontRaster {
             let src = (y * w) as usize;
             self.pixels[dst..dst + w as usize].copy_from_slice(&buf[src..src + w as usize]);
         }
-        self.dirty = true;
+        self.dirty = Some(match self.dirty.take() {
+            Some(d) => d.start.min(ay)..d.end.max(ay + h),
+            None => ay..ay + h,
+        });
     }
 
     fn alloc(&mut self, w: u32, h: u32) -> Result<(u32, u32), ()> {

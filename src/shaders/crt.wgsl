@@ -14,6 +14,7 @@ struct Crt {
     k: vec4<f32>, // monitor controls: tilt, pincushion, trapezoid (-1..1); composite (0/1)
     l: vec4<f32>, // warm-up (0 cold .. 1 warm), secs since a mode switch (<0 none), unused, frame number
     m: vec4<f32>, // room's average color (linear rgb), unused
+    cursor: array<vec4<f32>, 5>, // rect (px x0,y0,x1,y1); color + kind (0 none, 1 solid, 2 block); cell text, cell background, clear color (sRGB)
     swatch: array<vec4<f32>, 7>, // MAX_SWATCHES in src/render/crt.rs: uv rects that keep their true color
 };
 
@@ -151,6 +152,26 @@ fn signal(p: vec2<f32>, col_in: vec3<f32>, res: vec2<f32>, mono: bool) -> vec3<f
     return col;
 }
 
+// The cursor, when it's kept out of the glow passes to save power. `col` is
+// the picture at pixel `p`; a block shows the character under it cut out.
+fn cursor(p: vec2<f32>, col: vec3<f32>) -> vec3<f32> {
+    let kind = u.cursor[1].w;
+    if (kind < 0.5) {
+        return col;
+    }
+    let r = u.cursor[0];
+    let d = clamp(min(p - r.xy, r.zw - p) + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    var c = u.cursor[1].rgb;
+    if (kind > 1.5) {
+        // How much of this pixel the character covers.
+        let ink = u.cursor[2].rgb - u.cursor[3].rgb;
+        let here = linear_to_srgb(col) - u.cursor[3].rgb;
+        let cover = clamp(dot(here, ink) / max(dot(ink, ink), 1e-4), 0.0, 1.0);
+        c = mix(c, u.cursor[4].rgb, cover);
+    }
+    return mix(col, srgb_to_linear(c), d.x * d.y);
+}
+
 // 1 inside the rounded-rectangle tube face, 0 outside, anti-aliased edge.
 fn tube(t: vec2<f32>, res: vec2<f32>) -> f32 {
     // No bezel and square corners (fullscreen): the face is the whole window.
@@ -264,8 +285,21 @@ fn out_linear(c: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(linear_to_srgb(c), 1.0);
 }
 
+struct CrtIn {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    // The same for every pixel, so it's worked out once per vertex.
+    @location(1) @interpolate(flat) apl: f32,
+};
+
+@vertex
+fn vs_crt(@builtin(vertex_index) i: u32) -> CrtIn {
+    let v = fullscreen(i);
+    return CrtIn(v.pos, v.uv, picture_level());
+}
+
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: CrtIn) -> @location(0) vec4<f32> {
     let res = u.a.xy;
     let time = u.a.z;
     let mono = u.d.w > 0.5;
@@ -290,7 +324,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var t = crt_map(in.uv);
     // High-voltage sag: a bright picture grows a little. A cold tube's
     // picture starts a little small too, and grows as it warms up.
-    let apl = picture_level();
+    let apl = in.apl;
     let cold = 1.0 - u.l.x;
     t = (t - 0.5) * (1.0 - 0.006 * apl + 0.015 * cold) + 0.5;
     // Mode switch: the picture blanks, then rolls and tears while the
@@ -309,7 +343,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     if (dg > 0.0) {
-        let wob = vec2<f32>(sin(t.y * 23.0 + time * 47.0), sin(t.x * 17.0 + time * 39.0));
+        // Drive displacement from the coil clock, independent of frame rate.
+        let phase = u.g.w * TAU * 7.0;
+        let wob = vec2<f32>(sin(t.y * 23.0 + phase), sin(t.x * 17.0 + phase * 0.89));
+        let angle = 0.025 * dg * sin(phase);
+        t += vec2<f32>(0.5 - t.y, t.x - 0.5) * angle;
         let breathe = 1.0 + 0.02 * dg * sin(u.g.w * TAU * 7.0);
         t = (t - 0.5) * breathe + 0.5 + wob * 0.006 * dg;
     }
@@ -348,6 +386,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // the picture's luminance.
     let dd = tp * 2.0 - 1.0;
     // A cold tube is a little soft and misconverged.
+    // Vertical hold settles during the first moments of a cold start.
+    p.y += cold * cold * cold * sin(time * 18.0) * hdpi * 1.25;
     let conv = u.c.x + cold * 1.2 * hdpi;
     var col: vec3<f32>;
     if (mono) {
@@ -363,6 +403,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         col = video(p, 0.0, res);
     }
+    col = cursor(p, col);
     col = signal(p, col, res, mono);
     col *= beam_profile(p.y, luma(col));
     if (!mono) {

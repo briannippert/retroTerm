@@ -1,0 +1,18 @@
+[window]
+columns = 56
+rows = 12
+[font]
+path = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+size = 20
+[sound]
+enabled = false
+hum = false
+[update]
+check = false
+[crt]
+power_on = false
+animate = false
+warm_up = false
+mode_switch = false
+persistence = 0
+room_light = 0

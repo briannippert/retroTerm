@@ -1,6 +1,7 @@
 //! Window and application event dispatch.
 
 use super::*;
+use crate::animation::POWER_OFF_SECS;
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::ControlFlow;
@@ -21,7 +22,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(st)) = (cause, &self.state) {
+        if let (StartCause::ResumeTimeReached { .. }, Some(st)) = (cause, &self.state)
+            && !st.hidden()
+        {
             st.window.request_redraw();
         }
     }
@@ -50,6 +53,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => st.begin_power_off(),
+            WindowEvent::Destroyed => st.exit_now = true,
             WindowEvent::Resized(size) => {
                 let changed = st.renderer.size() != (size.width.max(1), size.height.max(1));
                 st.renderer.resize(size.width, size.height);
@@ -74,6 +78,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 st.damage();
             }
+            WindowEvent::Occluded(o) => {
+                st.occluded = o;
+                if !o {
+                    st.damage();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => st.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => st.on_mouse_move(position),
             WindowEvent::MouseInput { state, button, .. } => st.on_mouse_button(button, state),
@@ -91,6 +101,9 @@ impl ApplicationHandler<UserEvent> for App {
             && !st.screenshot_run
         {
             st.persist();
+            if let Err(e) = st.save_workspace() {
+                log::error!("save workspace: {e:#}");
+            }
         }
     }
 
@@ -98,10 +111,17 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
-        if st.exit_now {
+        // A hidden window may get no frames, so the power-off can't rely on
+        // drawing one to finish.
+        let power_off = Duration::from_secs_f32(POWER_OFF_SECS);
+        if st.exit_now || st.power_off_at.is_some_and(|t| t.elapsed() > 2 * power_off) {
             event_loop.exit();
             return;
         }
+        if st.search_due.is_some_and(|t| Instant::now() >= t) {
+            st.search_find(Direction::Left);
+        }
+        st.reload(Instant::now());
         st.sync_hum();
         st.sync_switches();
         if st
@@ -114,14 +134,30 @@ impl ApplicationHandler<UserEvent> for App {
         st.audio.idle(Instant::now());
         st.check_saver(Instant::now());
         let save_due = st.autosave(Instant::now());
-        if st.animating() {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        if st.hidden() {
+            // Keep the timers above going, without drawing.
+            let next = Instant::now() + HIDDEN_WAKE;
+            let next = [st.search_due, save_due]
+                .into_iter()
+                .flatten()
+                .fold(next, Instant::min);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        } else if st.animating() {
+            // Vsync paces this. The timer is for a hidden window whose
+            // frames the compositor holds back.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + HIDDEN_WAKE));
             st.window.request_redraw();
         } else {
             // Idle: wake only for the next cursor blink or a pending save.
             let since = Instant::now() - st.blink_epoch;
             let n = since.as_millis() / BLINK.as_millis() + 1;
             let mut next = st.blink_epoch + BLINK * n as u32;
+            if st.performance == config::Performance::Balanced && st.crt.enabled && st.crt.animate {
+                next = next.min(st.last_frame + Duration::from_millis(125));
+            }
+            if let Some(due) = st.search_due {
+                next = next.min(due);
+            }
             if let Some(due) = save_due {
                 next = next.min(due);
             }

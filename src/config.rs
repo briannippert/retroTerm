@@ -97,9 +97,22 @@ fn paths(list: &[&str]) -> Vec<PathBuf> {
     list.iter().map(PathBuf::from).collect()
 }
 
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Performance {
+    Battery,
+    Balanced,
+    #[default]
+    Authentic,
+    Maximum,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Config {
+    pub restore_session: bool,
+    pub bindings: std::collections::BTreeMap<String, String>,
+    pub performance: Performance,
     pub font: FontConfig,
     pub window: WindowConfig,
     pub shell: ShellConfig,
@@ -224,6 +237,7 @@ fn keep_switches(look: CrtConfig, base: &CrtConfig) -> CrtConfig {
         composite: base.composite,
         warm_up: base.warm_up,
         mode_switch: base.mode_switch,
+        cursor_glow: base.cursor_glow,
         webcam: base.webcam,
         text_mode: base.text_mode,
         ..look
@@ -355,7 +369,7 @@ pub struct ShellConfig {
 #[serde(rename_all = "lowercase")]
 pub enum Phosphor {
     Green,
-    /// P31, the bluer green of Apple's and Commodore's monitors.
+    /// The bluer green of Apple's and Commodore's monitors.
     Mint,
     Amber,
     White,
@@ -625,6 +639,9 @@ pub struct CrtConfig {
     /// Text size changes, fullscreen and window resizes click a relay and
     /// make the picture re-sync, like a monitor changing video mode.
     pub mode_switch: bool,
+    /// The blinking cursor glows and fades like the rest of the picture.
+    /// Off saves power: its blink no longer reruns the glow passes.
+    pub cursor_glow: bool,
     /// Take the room's light and reflection from the webcam.
     pub webcam: bool,
     pub text_mode: TextMode,
@@ -678,6 +695,7 @@ impl Default for CrtConfig {
             composite: false,
             warm_up: true,
             mode_switch: true,
+            cursor_glow: true,
             webcam: false,
             text_mode: TextMode::Native,
         }
@@ -853,6 +871,8 @@ pub enum Preset {
     DecVt100,
     DecVt220,
     Ibm5151,
+    Ibm5154,
+    Commodore1084,
     Ibm5153,
     SonyTrinitron,
 }
@@ -871,7 +891,7 @@ impl Preset {
     /// Looks of real monitors. These also set the tube's shape, the text
     /// mode of the machine they came with and, on color tubes, the mask type
     /// and composite signal.
-    pub const MONITORS: [Preset; 9] = [
+    pub const MONITORS: [Preset; 11] = [
         Preset::AppleMonitorII,
         Preset::AppleMonitorIII,
         Preset::Commodore1702,
@@ -880,6 +900,8 @@ impl Preset {
         Preset::DecVt220,
         Preset::Ibm5151,
         Preset::Ibm5153,
+        Preset::Ibm5154,
+        Preset::Commodore1084,
         Preset::SonyTrinitron,
     ];
 
@@ -897,6 +919,8 @@ impl Preset {
             Preset::CommodorePet => "Commodore PET 2001",
             Preset::DecVt100 => "DEC VT100",
             Preset::DecVt220 => "DEC VT220 (amber)",
+            Preset::Ibm5154 => "IBM 5154",
+            Preset::Commodore1084 => "Commodore 1084",
             Preset::Ibm5151 => "IBM 5151",
             Preset::Ibm5153 => "IBM 5153",
             Preset::SonyTrinitron => "Sony Trinitron",
@@ -922,7 +946,7 @@ impl Preset {
                 c.phosphor = Phosphor::White;
                 c.scanlines = 0.30;
                 c.bloom = 0.40;
-                c.persistence = 0.04;
+                c.persistence = 0.01;
                 c.mask = 0.10;
             }
             Preset::ColorTv => {
@@ -1018,13 +1042,13 @@ impl Preset {
                 c.curvature = 0.07;
                 c.scanlines = 0.6;
                 c.bloom = 0.7;
-                c.persistence = 0.04;
+                c.persistence = 0.01;
                 c.chromatic = 1.8;
                 c.vignette = 0.45;
                 c.flicker = 0.03;
                 c.smear = 0.1;
             }
-            // White P4 phosphor.
+            // White P4 phosphor: at most 7% of its light is left after 33 ms.
             Preset::DecVt100 => {
                 c.phosphor = Phosphor::White;
                 c.text_mode = TextMode::Dec;
@@ -1032,7 +1056,7 @@ impl Preset {
                 c.curvature = 0.05;
                 c.scanlines = 0.5;
                 c.bloom = 0.5;
-                c.persistence = 0.04;
+                c.persistence = 0.01;
                 c.chromatic = 1.4;
                 c.smear = 0.1;
                 c.noise = 0.02;
@@ -1072,6 +1096,23 @@ impl Preset {
                 c.glass = 0.02;
             }
             // CGA's digital RGB on a fine shadow mask: no composite artifacts.
+            Preset::Ibm5154 => {
+                c = Preset::Ibm5153.apply(base);
+                c.text_mode = TextMode::Ega;
+                c.scanlines = 0.35;
+                c.chromatic = 0.6;
+                c.bloom = 0.3;
+                c.mask = 0.25;
+            }
+            Preset::Commodore1084 => {
+                c = Preset::Commodore1702.apply(base);
+                c.composite = false;
+                c.text_mode = TextMode::C64;
+                c.scanlines = 0.45;
+                c.mask = 0.35;
+                c.chromatic = 0.8;
+                c.curvature = 0.04;
+            }
             Preset::Ibm5153 => {
                 c.phosphor = Phosphor::Color;
                 c.text_mode = TextMode::Cga;
@@ -1340,6 +1381,7 @@ pub fn update_config_text(
         ("composite", crt.composite, bc.map(|b| b.composite)),
         ("warm_up", crt.warm_up, bc.map(|b| b.warm_up)),
         ("mode_switch", crt.mode_switch, bc.map(|b| b.mode_switch)),
+        ("cursor_glow", crt.cursor_glow, bc.map(|b| b.cursor_glow)),
         ("webcam", crt.webcam, bc.map(|b| b.webcam)),
     ] {
         put_if(t, key, now, then, Value::from(now));
@@ -1351,6 +1393,21 @@ pub fn update_config_text(
         bc.map(|b| b.text_mode),
         Value::from(crt.text_mode.name()),
     );
+    for (key, now, then) in [
+        (
+            "scanline_period",
+            crt.scanline_period,
+            bc.map(|b| b.scanline_period),
+        ),
+        (
+            "tube_curvature",
+            crt.tube_curvature,
+            bc.map(|b| b.tube_curvature),
+        ),
+        ("bloom_spread", crt.bloom_spread, bc.map(|b| b.bloom_spread)),
+    ] {
+        put_if(t, key, now, then, num(now));
+    }
     let then = bc.map(look_numbers);
     for (i, (key, v)) in look_numbers(crt).into_iter().enumerate() {
         put_if(t, key, v, then.map(|n| n[i].1), num(v));
@@ -1379,19 +1436,125 @@ pub fn update_config_text(
     Ok(doc.to_string())
 }
 
+/// Exchange only visual settings. Never import shell, device or startup preferences.
+pub fn export_preset(p: &Persisted) -> Result<String> {
+    let mut doc = update_config_text("", p, None)?.parse::<toml_edit::DocumentMut>()?;
+    let mut crt = doc.remove("crt").context("missing CRT settings")?;
+    let table = crt.as_table_mut().context("invalid CRT settings")?;
+    for name in [
+        "webcam",
+        "animate",
+        "power_on",
+        "warm_up",
+        "mode_switch",
+        "cursor_glow",
+        "beam_sim",
+        "burn_in",
+        "enabled",
+    ] {
+        table.remove(name);
+    }
+    let mut out = toml_edit::DocumentMut::new();
+    out["crt"] = crt;
+    Ok(out.to_string())
+}
+
+pub fn import_preset(text: &str, base: &CrtConfig) -> Result<CrtConfig> {
+    anyhow::ensure!(text.len() <= 16384, "preset too large");
+    let doc = text.parse::<toml_edit::DocumentMut>()?;
+    anyhow::ensure!(
+        doc.get("crt").and_then(|t| t.get("phosphor")).is_some(),
+        "expected [crt] with phosphor"
+    );
+    let c = Config::parse(text)?.crt;
+    for param in Param::ALL
+        .into_iter()
+        .chain(Param::MONITOR)
+        .chain([Param::RoomLight, Param::Saturation])
+    {
+        let (name, min, max, _) = param.spec();
+        anyhow::ensure!((min..=max).contains(&param.get(&c)), "invalid {name}");
+    }
+    anyhow::ensure!(
+        (0.0..=360.0).contains(&c.custom_hue)
+            && (0.0..=100.0).contains(&c.scanline_period)
+            && (0.0..=1.0).contains(&c.tube_curvature)
+            && (0.0..=100.0).contains(&c.bloom_spread),
+        "invalid tube settings"
+    );
+    Ok(CrtConfig {
+        enabled: true,
+        webcam: base.webcam,
+        animate: base.animate,
+        power_on: base.power_on,
+        warm_up: base.warm_up,
+        mode_switch: base.mode_switch,
+        cursor_glow: base.cursor_glow,
+        beam_sim: base.beam_sim,
+        burn_in: base.burn_in,
+        ..c
+    })
+}
+
 /// Save `p` to `path`, creating it if needed. See `update_config_text` for
 /// `base`.
 pub fn save(path: &Path, p: &Persisted, base: Option<&Persisted>) -> Result<()> {
+    let target = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let path = target.as_path();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    // Lock a stable sibling: replacing the config changes its inode.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(sibling(path, ".lock"))?;
+    lock.try_lock()
+        .context("another window is saving settings")?;
     let existing = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+        Ok(t) => {
+            Config::parse(&t)?;
+            t
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        Err(e) => return Err(e.into()),
     };
     let text = update_config_text(&existing, p, base)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Config::parse(&text)?;
+    if !existing.is_empty() && existing != text {
+        atomic_write(&sibling(path, ".bak"), &existing)?;
     }
-    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    atomic_write(path, &text).with_context(|| format!("writing {}", path.display()))
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+pub fn atomic_write(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    if let Ok(meta) = path.metadata() {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 impl Config {
@@ -1420,13 +1583,53 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config> {
-        Ok(toml::from_str(text)?)
+        let mut cfg: Self = toml::from_str(text)?;
+        cfg.bindings = cfg
+            .bindings
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
+        for v in cfg.bindings.values() {
+            anyhow::ensure!(crate::commands::action(v).is_some(), "unknown command: {v}");
+        }
+        Ok(cfg)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_save_preserves_backup_and_invalid_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let snapshot = Persisted::from_config(&Config::default());
+        std::fs::write(&path, "# previous").unwrap();
+        save(&path, &snapshot, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sibling(&path, ".bak")).unwrap(),
+            "# previous"
+        );
+        Config::load(Some(&path)).unwrap();
+        std::fs::write(&path, "[broken").unwrap();
+        assert!(save(&path, &snapshot, None).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[broken");
+    }
+
+    #[test]
+    fn locked_save_keeps_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# original").unwrap();
+        let lock = std::fs::File::create(sibling(&path, ".lock")).unwrap();
+        lock.lock().unwrap();
+        let snapshot = Persisted::from_config(&Config::default());
+        assert!(save(&path, &snapshot, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# original");
+        drop(lock);
+        save(&path, &snapshot, None).unwrap();
+    }
 
     #[test]
     fn empty_config_is_default() {
@@ -1484,6 +1687,25 @@ mod tests {
             for k in Param::ALL {
                 assert_eq!(k.quantize(k.get(&c)), k.get(&c), "{p:?} {k:?}");
             }
+        }
+    }
+
+    #[test]
+    fn clipboard_presets_are_visual_only() {
+        let mut p = Persisted::from_config(&Config::default());
+        p.crt = Preset::Ibm5154.apply(&p.crt);
+        p.crt.webcam = true;
+        let text = export_preset(&p).unwrap();
+        assert!(!text.contains("webcam"));
+        let restored = import_preset(&text, &CrtConfig::default()).unwrap();
+        assert!(!restored.webcam);
+        assert!(Preset::Ibm5154.matches(&restored));
+        assert!(import_preset("garbage", &restored).is_err());
+        for preset in Preset::ALL.into_iter().chain(Preset::MONITORS) {
+            p.crt = preset.apply(&CrtConfig::default());
+            let restored =
+                import_preset(&export_preset(&p).unwrap(), &CrtConfig::default()).unwrap();
+            assert!(preset.matches(&restored));
         }
     }
 

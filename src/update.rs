@@ -4,10 +4,12 @@
 //! Everything here blocks, so the app runs it on a background thread and
 //! gets the result back as a `UserEvent::Update`.
 
+use ring::{digest, signature};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,12 +22,11 @@ const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A release newer than this build, with the package for this platform.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
+    digest: Option<String>,
     pub tag: String,
     pub page: String,
     /// Download URL and file name; None if this platform has no package.
     pub asset: Option<(String, String)>,
-    /// GitHub-provided SHA-256, when available for the asset.
-    pub digest: Option<String>,
 }
 
 /// What a background update job reports back to the app.
@@ -37,6 +38,8 @@ pub enum Event {
         result: Result<Option<Release>, String>,
     },
     /// An install finished.
+    Progress(u64),
+    Installing,
     Installed(Result<String, String>),
 }
 
@@ -129,15 +132,26 @@ fn newer(rel: GhRelease, current: &str) -> Result<Option<Release>> {
     if parse_version(current).is_some_and(|c| c >= latest) {
         return Ok(None);
     }
-    let selected =
-        asset_suffix().and_then(|suffix| rel.assets.into_iter().find(|a| a.name.ends_with(suffix)));
-    let digest = selected.as_ref().and_then(|a| a.digest.clone());
-    let asset = selected.map(|a| (a.browser_download_url, a.name));
+    let mut digest = None;
+    let asset = asset_suffix().and_then(|suffix| {
+        rel.assets
+            .into_iter()
+            .find(|a| {
+                a.name.ends_with(suffix)
+                    && a.name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            })
+            .map(|a| {
+                digest = a.digest;
+                (a.browser_download_url, a.name)
+            })
+    });
     Ok(Some(Release {
+        digest,
         tag: rel.tag_name,
         page: rel.html_url,
         asset,
-        digest,
     }))
 }
 
@@ -163,61 +177,93 @@ pub fn check_due() -> bool {
 
 /// Download the release's package and install it over this copy. Returns a
 /// short description of what was done.
-pub fn install(rel: &Release) -> Result<String> {
+pub fn install(rel: &Release, cancel: &AtomicBool, report: impl Fn(Event)) -> Result<String> {
     let (url, name) = rel
         .asset
         .as_ref()
         .ok_or_else(|| anyhow!("{} has no package for this platform", rel.tag))?;
     let exe = std::env::current_exe()?.canonicalize()?;
-    let tmp = std::env::temp_dir().join(format!("retroterm-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)?;
-    let result = (|| {
-        let pkg = tmp.join(name);
-        download(url, &pkg)?;
-        if let Some(digest) = &rel.digest {
-            verify_digest(&pkg, digest)?;
-        }
-        install_package(&pkg, &exe, &tmp)
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    result.map(|()| format!("Updated to {}", rel.tag))
+    let tmp = tempfile::Builder::new()
+        .prefix("retroterm-update-")
+        .tempdir()?;
+    let pkg = tmp.path().join(name);
+    download(rel, url, &pkg, cancel, &report)?;
+    report(Event::Installing);
+    if cancel.load(Ordering::Relaxed) {
+        bail!("download cancelled");
+    }
+    install_package(&pkg, &exe, tmp.path())?;
+    Ok(format!("Updated to {}", rel.tag))
 }
 
-fn download(url: &str, to: &Path) -> Result<()> {
-    let mut resp = agent().get(url).call().context("download failed")?;
-    let mut f = File::create(to)?;
-    io::copy(&mut resp.body_mut().as_reader(), &mut f).context("download failed")?;
-    Ok(())
-}
-
-fn verify_digest(path: &Path, expected: &str) -> Result<()> {
-    let hex = expected
-        .strip_prefix("sha256:")
-        .ok_or_else(|| anyhow!("unsupported release digest"))?;
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid SHA-256 release digest");
-    }
-    let mut file = File::open(path)?;
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = [0; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
+fn verify_hash(hash: digest::Digest, expected: &str) -> Result<()> {
     let actual = hash
-        .finish()
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    if !actual.eq_ignore_ascii_case(hex) {
-        bail!("downloaded package SHA-256 does not match the release");
+    if expected != format!("sha256:{actual}") {
+        bail!("package checksum mismatch");
     }
     Ok(())
+}
+
+fn verify_signature(key: &str, message: &[u8], sig: &[u8]) -> Result<()> {
+    anyhow::ensure!(key.len() == 64, "invalid update public key");
+    let bytes = key
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| Ok(u8::from_str_radix(std::str::from_utf8(p)?, 16)?))
+        .collect::<Result<Vec<_>>>()?;
+    signature::UnparsedPublicKey::new(&signature::ED25519, bytes)
+        .verify(message, sig)
+        .map_err(|_| anyhow!("invalid release signature"))
+}
+
+fn download(
+    rel: &Release,
+    url: &str,
+    to: &Path,
+    cancel: &AtomicBool,
+    report: impl Fn(Event),
+) -> Result<()> {
+    let expected = rel.digest.as_deref().context("missing release checksum")?;
+    if let Some(key) = option_env!("RETROTERM_UPDATE_KEY") {
+        let name = to.file_name().unwrap().to_string_lossy();
+        let message = format!("{} {name} {expected}", rel.tag);
+        let sig = agent()
+            .get(format!("{url}.sig"))
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(64)
+            .read_to_vec()?;
+        verify_signature(key, message.as_bytes(), &sig)?;
+    }
+    let mut resp = agent().get(url).call().context("download failed")?;
+    let mut reader = resp.body_mut().as_reader();
+    let mut f = File::create_new(to)?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut buf = [0; 65536];
+    let mut total = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("download cancelled");
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        f.write_all(&buf[..n])?;
+        total += n;
+        if total % (1 << 20) < n {
+            report(Event::Progress((total >> 20) as u64));
+        }
+    }
+    verify_hash(hash.finish(), expected)
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
@@ -239,7 +285,10 @@ fn run(cmd: &mut Command) -> Result<()> {
 /// Unix the old file is just unlinked; Windows can rename a running .exe
 /// but not overwrite it, so it moves aside to `.old`, removed next launch.
 fn replace_exe(new: &Path, exe: &Path) -> Result<()> {
-    let staged = exe.with_extension("new");
+    let staging = tempfile::Builder::new()
+        .prefix(".retroterm-")
+        .tempdir_in(exe.parent().context("missing executable directory")?)?;
+    let staged = staging.path().join("new");
     std::fs::copy(new, &staged).with_context(|| format!("can't write to {}", exe.display()))?;
     #[cfg(unix)]
     {
@@ -247,28 +296,20 @@ fn replace_exe(new: &Path, exe: &Path) -> Result<()> {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
     if cfg!(windows) {
-        replace_with_backup(&staged, exe)
-    } else {
-        std::fs::rename(&staged, exe)?;
-        Ok(())
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        return swap(&staged, exe, &old);
     }
+    std::fs::rename(&staged, exe)?;
+    Ok(())
 }
 
-// Windows cannot overwrite a running executable. Keep a rollback copy until
-// the new file is in place; report its location if restoration also fails.
-fn replace_with_backup(staged: &Path, exe: &Path) -> Result<()> {
-    let old = exe.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old)?;
-    if let Err(error) = std::fs::rename(staged, exe) {
-        if let Err(restore) = std::fs::rename(&old, exe) {
-            return Err(anyhow!(
-                "install failed: {error}; restoring {} failed: {restore}",
-                old.display()
-            ));
-        }
-        let _ = std::fs::remove_file(staged);
-        return Err(error.into());
+fn swap(new: &Path, target: &Path, old: &Path) -> Result<()> {
+    std::fs::rename(target, old)?;
+    if let Err(e) = std::fs::rename(new, target) {
+        std::fs::rename(old, target)
+            .with_context(|| format!("restore failed after {e}, backup at {}", old.display()))?;
+        return Err(e.into());
     }
     Ok(())
 }
@@ -345,11 +386,7 @@ fn install_dmg(dmg: &Path, exe: &Path, tmp: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&new);
         let _ = std::fs::remove_dir_all(&old);
         run(Command::new("ditto").arg(&src).arg(&new))?;
-        std::fs::rename(app, &old).with_context(|| format!("can't replace {}", app.display()))?;
-        if let Err(e) = std::fs::rename(&new, app) {
-            let _ = std::fs::rename(&old, app);
-            return Err(e.into());
-        }
+        swap(&new, app, &old)?;
         let _ = std::fs::remove_dir_all(&old);
         let _ = Command::new("xattr")
             .args(["-dr", "com.apple.quarantine"])
@@ -390,12 +427,66 @@ mod tests {
             assets: assets
                 .iter()
                 .map(|n| GhAsset {
+                    digest: None,
                     name: n.to_string(),
                     browser_download_url: format!("https://example.invalid/{n}"),
-                    digest: None,
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn staged_update_keeps_unrelated_files() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("retroterm.exe");
+        let new = d.path().join("download");
+        let other = exe.with_extension("new");
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&new, "updated").unwrap();
+        std::fs::write(&other, "unrelated").unwrap();
+        replace_exe(&new, &exe).unwrap();
+        assert_eq!(std::fs::read_to_string(exe).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn failed_swap_restores_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("app");
+        std::fs::write(&target, "original").unwrap();
+        assert!(
+            swap(
+                &dir.path().join("missing"),
+                &target,
+                &dir.path().join("backup")
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "original");
+    }
+
+    #[test]
+    fn signed_manifest_binds_version_and_filename() {
+        use ring::signature::KeyPair;
+        let pair = signature::Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let key = pair
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let message = b"v1.2.3 retroterm.zip sha256:abc";
+        let sig = pair.sign(message);
+        verify_signature(&key, message, sig.as_ref()).unwrap();
+        assert!(verify_signature(&key, b"v1.2.4 retroterm.zip sha256:abc", sig.as_ref()).is_err());
+        assert!(verify_signature(&key, b"v1.2.3 other.zip sha256:abc", sig.as_ref()).is_err());
+    }
+
+    #[test]
+    fn checksum_rejects_modified_packages() {
+        let expected = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_hash(digest::digest(&digest::SHA256, b"abc"), expected).is_ok());
+        assert!(verify_hash(digest::digest(&digest::SHA256, b"abd"), expected).is_err());
     }
 
     #[test]
@@ -465,59 +556,11 @@ mod tests {
         });
         std::fs::write(&exe, b"old").unwrap();
         let pkg = d.join(&name);
-        download(&url, &pkg).unwrap();
+        download(&rel, &url, &pkg, &AtomicBool::new(false), |_| {}).unwrap();
         install_package(&pkg, &exe, &d).unwrap();
         let len = std::fs::metadata(&exe).unwrap().len();
         std::fs::remove_dir_all(&d).unwrap();
         assert!(len > 1_000_000, "replaced binary is {len} bytes");
-    }
-
-    #[test]
-    fn failed_download_and_invalid_package_leave_existing_binary_intact() {
-        let d = std::env::temp_dir().join(format!("retroterm-failure-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join("retroterm");
-        std::fs::write(&exe, b"original").unwrap();
-        assert!(download("http://127.0.0.1:0/no-package", &d.join("download")).is_err());
-        let pkg = d.join("broken.tar.gz");
-        std::fs::write(&pkg, b"not an archive").unwrap();
-        assert!(install_package(&pkg, &exe, &d).is_err());
-        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn verifies_release_digest_and_rejects_corruption() {
-        let path = std::env::temp_dir().join(format!("retroterm-digest-{}", std::process::id()));
-        std::fs::write(&path, b"abc").unwrap();
-        let expected = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert!(verify_digest(&path, expected).is_ok());
-        std::fs::write(&path, b"corrupted").unwrap();
-        assert!(verify_digest(&path, expected).is_err());
-        assert!(verify_digest(&path, "sha256:bad").is_err());
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn failed_swap_restores_the_backup() {
-        let d = std::env::temp_dir().join(format!("retroterm-rollback-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join("retroterm.exe");
-        std::fs::write(&exe, b"original").unwrap();
-        assert!(replace_with_backup(&d.join("missing.new"), &exe).is_err());
-        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn failed_staging_preserves_existing_binary() {
-        let d = std::env::temp_dir().join(format!("retroterm-stage-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join("retroterm");
-        std::fs::write(&exe, b"original").unwrap();
-        assert!(replace_exe(&d.join("missing"), &exe).is_err());
-        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

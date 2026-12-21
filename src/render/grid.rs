@@ -126,13 +126,45 @@ pub fn to_f32(c: Rgb) -> [f32; 4] {
 
 // ---------------------------------------------------------------- building
 
+#[derive(Default)]
 pub struct FrameCells {
     pub bg: Vec<Instance>,
     pub fg: Vec<Instance>,
     pub clear: [f32; 4],
+    /// The cursor is on screen and not hidden by the program, so blinking
+    /// changes the picture.
+    pub cursor: bool,
+    /// The cursor, when the CRT pass draws it instead of these cells.
+    pub overlay: Option<CursorOverlay>,
+}
+
+/// A cursor drawn by the CRT pass, over the finished glow. Colors are sRGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorOverlay {
+    /// Pixels: x0, y0, x1, y1.
+    pub rect: [f32; 4],
+    pub color: [f32; 4],
+    /// Covers the whole cell, so the character shows in `clear`.
+    pub block: bool,
+    /// The cell's own colors, to find the character under a block.
+    pub fg: [f32; 4],
+    pub bg: [f32; 4],
 }
 
 impl FrameCells {
+    pub fn add_pane(&mut self, other: Self, layout: &Layout) {
+        self.bg.push(quad(
+            [
+                layout.origin_x,
+                layout.origin_y,
+                layout.cols as f32 * layout.cell_w,
+                layout.rows as f32 * layout.cell_h,
+            ],
+            other.clear,
+        ));
+        self.bg.extend(other.bg);
+        self.fg.extend(other.fg);
+    }
     /// Rough average brightness of the frame (0..1) for a `w`x`h` px
     /// screen: background rects at full area, glyphs at about a third of
     /// their box, since that's how much of a cell a character's strokes
@@ -179,6 +211,8 @@ const CURRENT_FG: Rgb = Rgb { r: 0, g: 0, b: 0 };
 pub struct CursorStyle {
     pub visible: bool,
     pub focused: bool,
+    /// Leave a focused cursor to the CRT pass (see [`CursorOverlay`]).
+    pub overlay: bool,
 }
 
 pub fn build<T: EventListener>(
@@ -197,10 +231,14 @@ pub fn build<T: EventListener>(
         bg: Vec::with_capacity(256),
         fg: Vec::with_capacity(layout.cols * layout.rows),
         clear: to_f32(default_bg),
+        cursor: false,
+        overlay: None,
     };
 
     let cursor_vp = point_to_viewport(content.display_offset, content.cursor.point);
     let cursor_shape = content.cursor.shape;
+    out.cursor = cursor_shape != CursorShape::Hidden
+        && cursor_vp.is_some_and(|c| c.line < layout.rows && c.column.0 < layout.cols);
     let selection = content.selection;
 
     for indexed in content.display_iter {
@@ -242,10 +280,31 @@ pub fn build<T: EventListener>(
             fg = bg;
         }
 
-        let is_cursor = cursor.visible
-            && cursor_shape != CursorShape::Hidden
+        let mut is_cursor = cursor_shape != CursorShape::Hidden
             && cursor_vp.is_some_and(|c| c.line == vp.line && c.column == vp.column);
         let cursor_color = colors[NamedColor::Cursor as usize].unwrap_or(fg);
+        let thick = (ch / 12.0).round().max(1.0);
+        if is_cursor && cursor.overlay && cursor.focused {
+            let rect = match cursor_shape {
+                CursorShape::Block => Some([x, y, x + width, y + ch]),
+                CursorShape::Underline => Some([x, y + ch - 2.0 * thick, x + width, y + ch]),
+                CursorShape::Beam => Some([x, y, x + 2.0 * thick, y + ch]),
+                _ => None,
+            };
+            if let Some(rect) = rect {
+                out.overlay = Some(CursorOverlay {
+                    rect,
+                    color: to_f32(cursor_color),
+                    block: cursor_shape == CursorShape::Block,
+                    fg: to_f32(fg),
+                    bg: to_f32(bg),
+                });
+                // Its blinking no longer changes these cells.
+                out.cursor = false;
+                is_cursor = false;
+            }
+        }
+        is_cursor &= cursor.visible;
 
         if is_cursor && cursor.focused && cursor_shape == CursorShape::Block {
             bg = cursor_color;
@@ -258,7 +317,7 @@ pub fn build<T: EventListener>(
 
         if is_cursor {
             let c = to_f32(cursor_color);
-            let t = (ch / 12.0).round().max(1.0);
+            let t = thick;
             match (cursor.focused, cursor_shape) {
                 (true, CursorShape::Block) => {}
                 (true, CursorShape::Underline) => {
@@ -552,6 +611,10 @@ pub fn draw_find_bar(
     screen: &Layout,
     out: &mut FrameCells,
 ) {
+    // Opaque rows cover glyphs from all panes, drawn in a separate pass.
+    let y = screen.origin_y + row as f32 * screen.cell_h;
+    out.fg
+        .retain(|g| !(y..y + screen.cell_h).contains(&(g.rect[1] + g.rect[3] * 0.5)));
     const BAR: [f32; 4] = [0.667, 0.667, 0.667, 1.0];
     const TEXT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     let (cw, ch) = (screen.cell_w, screen.cell_h);
@@ -704,31 +767,35 @@ impl GridPipeline {
     }
 
     pub fn upload_atlas(&self, queue: &wgpu::Queue, raster: &mut FontRaster) {
-        if !raster.dirty {
+        let Some(rows) = raster.dirty.take() else {
             return;
-        }
+        };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: rows.start,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
-            &raster.pixels,
+            &raster.pixels[(rows.start * ATLAS_SIZE) as usize..(rows.end * ATLAS_SIZE) as usize],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(ATLAS_SIZE),
-                rows_per_image: Some(ATLAS_SIZE),
+                rows_per_image: Some(rows.end - rows.start),
             },
             wgpu::Extent3d {
                 width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
+                height: rows.end - rows.start,
                 depth_or_array_layers: 1,
             },
         );
-        raster.dirty = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -737,6 +804,7 @@ impl GridPipeline {
         target: &wgpu::TextureView,
         size: (u32, u32),
         cells: &FrameCells,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
     ) {
         let total = cells.bg.len() + cells.fg.len();
         if total > self.capacity {
@@ -773,7 +841,7 @@ impl GridPipeline {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -802,6 +870,8 @@ mod tests {
             bg: Vec::new(),
             fg: Vec::new(),
             clear: [0.0, 0.0, 0.0, 1.0],
+            cursor: false,
+            overlay: None,
         };
         assert_eq!(dark.picture_level(100.0, 100.0), 0.0);
         // A white background over half the screen.
@@ -815,6 +885,8 @@ mod tests {
             bg: Vec::new(),
             fg: vec![inst([0.0, 0.0, 100.0, 100.0], 1.0)],
             clear: [0.0, 0.0, 0.0, 1.0],
+            cursor: false,
+            overlay: None,
         };
         let l = text.picture_level(100.0, 100.0);
         assert!(l > 0.2 && l < 0.5, "{l}");
