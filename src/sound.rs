@@ -541,7 +541,7 @@ mod tests {
     fn power_off_fits_the_power_off_animation() {
         // The process exits when the animation ends; the sound must be done.
         let secs = synth(Sound::PowerOff, 48_000.0).len() as f32 / 48_000.0;
-        assert!(secs <= crate::app::POWER_OFF_SECS, "{secs}");
+        assert!(secs <= crate::animation::POWER_OFF_SECS, "{secs}");
     }
 
     #[test]

@@ -230,3 +230,12 @@ The visual test compares green, amber, white and color captures against the PNGs
 
 * Bold and italic are synthesized from the regular face (pixel-smear and shear).
 * No ligatures, and no Kitty keyboard protocol.
+
+### Prioritized compatibility and accessibility follow-ups
+
+1. Evaluate screen reader and assistive technology integration, keyboard-only
+   operation, and readable high-contrast settings with users who rely on them.
+2. Add Kitty keyboard protocol support and test interactive applications that
+   rely on extended key reporting.
+3. Investigate ligature support and proper bold and italic font faces while
+   preserving terminal cell alignment and fallback behavior.
