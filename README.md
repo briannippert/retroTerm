@@ -121,6 +121,8 @@ Editing the config updates shortcuts, the performance profile, CRT settings, sav
 
 When more than one tab is open, the top row becomes a tab bar. Click a tab to switch to it, middle-click a tab to close it, or click `[+]` to open a new one. New tab and Close tab are also in the command palette. A tab's label is the title its shell sets, and a ♪ marks a tab whose bell rang in the background. On Linux, a new tab starts in the current tab's directory. `-e PROGRAM` runs only in the first tab; later tabs open your shell. Closing the last tab, or exiting its shell, closes the window.
 
+If a program is still running in any tab, closing the window asks first and lists what would be ended. Background jobs (`command &`) don't count on Linux and macOS.
+
 
 **Split panes** opens a fresh shell to the right of the current tab. Click a pane or run **Focus other pane**. Selecting another tab replaces the right pane. **Unsplit panes** keeps both shells open as tabs. Closing either visible tab also ends the split.
 

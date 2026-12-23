@@ -52,7 +52,7 @@ impl ApplicationHandler<UserEvent> for App {
             log::debug!("window event: {event:?}");
         }
         match event {
-            WindowEvent::CloseRequested => st.begin_power_off(),
+            WindowEvent::CloseRequested => st.request_quit(Action::QuitNow),
             WindowEvent::Destroyed => st.exit_now = true,
             WindowEvent::Resized(size) => {
                 let changed = st.renderer.size() != (size.width.max(1), size.height.max(1));

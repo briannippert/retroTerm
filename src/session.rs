@@ -82,8 +82,13 @@ pub struct Session {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     notifier: Notifier,
     /// The shell's process id, where the platform exposes it.
-    #[allow(dead_code)]
     pid: Option<u32>,
+    /// The terminal's controlling side, to ask what's in the foreground.
+    #[cfg(unix)]
+    pty: std::fs::File,
+    /// `pid` is macOS's login(1), with the shell as its child.
+    #[cfg(unix)]
+    login: bool,
 }
 
 pub struct SessionOptions<'a> {
@@ -137,8 +142,10 @@ impl Session {
         let pty = tty::new(&opts, size.window_size(cell.0, cell.1), 0)?;
         #[cfg(unix)]
         let pid = Some(pty.child().id());
-        #[cfg(not(unix))]
-        let pid = None;
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(|p| p.get());
+        #[cfg(unix)]
+        let master = pty.file().try_clone()?;
         let event_loop = EventLoop::new(term.clone(), listener, pty, opts.drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
@@ -147,7 +154,23 @@ impl Session {
             term,
             notifier,
             pid,
+            #[cfg(unix)]
+            pty: master,
+            #[cfg(unix)]
+            login: cfg!(target_os = "macos") && opts.shell.is_none(),
         })
+    }
+
+    /// The program running in the shell, or None while it's at its prompt.
+    pub fn running(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            crate::process::foreground(&self.pty, self.pid?, self.login)
+        }
+        #[cfg(windows)]
+        {
+            crate::process::child_of(self.pid?)
+        }
     }
 
     /// The shell's current directory, so a new tab can start there.
@@ -266,6 +289,13 @@ mod tests {
         wait_for("leaving the alternate screen", || {
             !first.term.lock().mode().contains(TermMode::ALT_SCREEN)
         });
+        assert_eq!(first.running(), None);
+        first.write(b"sleep 60\n".to_vec());
+        wait_for("sleep to be seen running", || {
+            first.running().as_deref() == Some("sleep")
+        });
+        first.write(b"\x03".to_vec());
+        wait_for("the prompt to return", || first.running().is_none());
         drop(first);
         second.write(b"printf 'SECOND-%s\\n' OK\n".to_vec());
         wait_for("the second session's output", || {
