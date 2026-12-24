@@ -59,7 +59,10 @@ pub enum Action {
     Settings,
     Help,
     CloseMenu,
+    /// Quit, asking first if programs are still running.
     Quit,
+    /// Quit without asking.
+    QuitNow,
     Find,
     OpenLink,
     CopyLink,
@@ -81,7 +84,10 @@ pub enum Action {
     /// Install the available update (or open its page, if it has no
     /// package for this platform).
     InstallUpdate,
+    /// Restart into the installed update, asking first like `Quit`.
     RestartForUpdate,
+    /// The same without asking.
+    RestartNow,
 }
 
 /// Where the updater is, for its menu item.
@@ -104,6 +110,9 @@ pub const SAVER_MINUTES: [u32; 5] = [1, 5, 10, 30, 60];
 /// The most looks the Presets menu keeps.
 pub const MAX_LOOKS: usize = 9;
 
+/// The most running programs the quit warning lists.
+const MAX_RUNNING: usize = 5;
+
 /// Volume steps offered in the Sound menu.
 pub const VOLUMES: [(&str, f32); 3] = [("Quiet", 0.25), ("Medium", 0.5), ("Loud", 1.0)];
 
@@ -121,6 +130,8 @@ pub enum PanelId {
     Screen,
     Sound,
     Help,
+    /// "Programs are still running": see [`Menu::confirm_quit`].
+    ConfirmQuit,
     Toast,
 }
 
@@ -640,7 +651,8 @@ pub fn build(id: PanelId, ctx: &MenuContext) -> (String, Vec<Item>) {
                 action("OK", "", Action::CloseMenu),
             ],
         ),
-        PanelId::Toast => (String::new(), Vec::new()),
+        // These hold text of their own, made when they open.
+        PanelId::ConfirmQuit | PanelId::Toast => (String::new(), Vec::new()),
     }
 }
 
@@ -1328,6 +1340,53 @@ impl Menu {
         }
     }
 
+    /// Asks before quitting ends the `running` programs, each with its tab's
+    /// number; `then` goes ahead. Cancel is highlighted.
+    pub fn confirm_quit(
+        running: &[(usize, String)],
+        then: Action,
+        ctx: MenuContext,
+        m: &Metrics,
+        now: Instant,
+    ) -> Self {
+        let restart = then == Action::RestartNow;
+        let (title, go) = if restart {
+            ("Restart retroTerm?", "Restart anyway")
+        } else {
+            ("Quit retroTerm?", "Quit anyway")
+        };
+        let short = |name: &str| name.chars().take(24).collect::<String>();
+        let mut items = Vec::new();
+        if let [(_, name)] = running {
+            items.push(Item::Text(format!("{} is still running.", short(name))));
+        } else {
+            items.push(Item::Text("Programs are still running:".into()));
+            items.extend(
+                running
+                    .iter()
+                    .take(MAX_RUNNING)
+                    .map(|(tab, name)| Item::Text(format!("  Tab {tab}: {}", short(name)))),
+            );
+            if running.len() > MAX_RUNNING {
+                let more = running.len() - MAX_RUNNING;
+                items.push(Item::Text(format!("  and {more} more")));
+            }
+        }
+        items.extend([
+            Item::Separator,
+            action(go, "", then),
+            action("Cancel", "", Action::CloseMenu),
+        ]);
+        let mut p = Panel::new(PanelId::ConfirmQuit, title.into(), items, now);
+        center(&mut p, m);
+        p.move_hover(-1);
+        Menu {
+            panels: vec![p],
+            pinned: false,
+            ctx,
+        }
+    }
+
     /// The Settings panel: tabbed, centered in the bounds.
     pub fn settings(ctx: MenuContext, m: &Metrics, now: Instant) -> Self {
         let mut p = Panel::tabbed(PanelId::Settings, &SETTINGS_TABS, &ctx, now);
@@ -1381,6 +1440,10 @@ impl Menu {
     /// Re-read live state (after an action) without moving anything.
     pub fn refresh(&mut self, ctx: MenuContext, m: &Metrics) {
         for p in &mut self.panels {
+            if p.id == PanelId::ConfirmQuit {
+                center(p, m);
+                continue;
+            }
             p.rebuild(&ctx);
             if p.tabs.is_empty() {
                 let (x, y) = (p.x, p.y);
@@ -2057,6 +2120,28 @@ mod tests {
         menu.refresh(c, &M);
         assert!(matches!(menu.top().items[1], Item::Slider { value, .. } if value == 1.0));
         assert_eq!(menu.top().tab, 1);
+    }
+
+    #[test]
+    fn quit_warning_lists_programs_and_defaults_to_cancel() {
+        let now = Instant::now();
+        let one = [(1, "vim".to_string())];
+        let mut menu = Menu::confirm_quit(&one, Action::QuitNow, ctx(), &M, now);
+        assert!(row_text(menu.top(), 1).contains("vim is still running."));
+        // An update event refreshes the open menu; the warning must survive.
+        menu.refresh(ctx(), &M);
+        assert!(row_text(menu.top(), 1).contains("vim is still running."));
+        assert_eq!(menu.key(Key::Enter, &M, now), Some(Action::CloseMenu));
+        assert_eq!(menu.key(Key::Escape, &M, now), Some(Action::CloseMenu));
+        menu.key(Key::Up, &M, now);
+        assert_eq!(menu.key(Key::Enter, &M, now), Some(Action::QuitNow));
+
+        let many: Vec<_> = (1..=8).map(|i| (i, "x".repeat(100))).collect();
+        let menu = Menu::confirm_quit(&many, Action::RestartNow, ctx(), &M, now);
+        let p = menu.top();
+        assert!(row_text(p, 2).contains("Tab 1: xxx"));
+        assert!(row_text(p, 2 + MAX_RUNNING).contains("and 3 more"));
+        assert!(p.width <= 40);
     }
 
     #[test]

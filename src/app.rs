@@ -87,11 +87,20 @@ struct Tab {
     default_title: String,
     /// Bell rang while the tab was in the background.
     bell: bool,
+    /// Runs a program given with `-e`, not a shell at a prompt.
+    program: bool,
 }
 
 impl Tab {
     fn title(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.default_title)
+    }
+
+    /// The program that closing the tab would end, if any.
+    fn running(&self) -> Option<String> {
+        self.session
+            .running()
+            .or_else(|| self.program.then(|| self.default_title.clone()))
     }
 }
 
@@ -329,6 +338,10 @@ impl App {
             attrs = attrs.with_name("retroterm", "retroterm");
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
+        #[cfg(target_os = "macos")]
+        if crate::macos::quit_closes_window(&window).is_none() {
+            log::warn!("Cmd+Q will quit without asking about running programs");
+        }
 
         let scale = window.scale_factor() as f32;
         if (scale - 1.0).abs() > f32::EPSILON {
@@ -464,6 +477,10 @@ impl App {
         }
         if st.tabs.is_empty() {
             st.spawn_tab(&first, None)?;
+            st.tabs[0].program = self.first_command.as_ref().is_some_and(|c| {
+                let program = c.program.as_deref().unwrap_or_default();
+                !crate::process::is_prompt(program, &c.args)
+            });
         }
         st.set_room(Room::stand_in());
         st.renderer.raster.set_text_mode(st.crt.text_mode);
@@ -559,6 +576,7 @@ impl State {
             title: None,
             default_title: program_name(shell),
             bell: false,
+            program: false,
         });
         // The tab bar may have just appeared, shrinking every tab's grid.
         self.relayout();
@@ -581,7 +599,7 @@ impl State {
             return;
         }
         if self.tabs.len() == 1 {
-            self.begin_power_off();
+            self.request_quit(Action::QuitNow);
             return;
         }
         if i == self.active {
@@ -790,6 +808,34 @@ impl State {
         self.picture.key = None;
         self.last_damage = Instant::now();
         self.window.request_redraw();
+    }
+
+    /// Do `then` (quit or restart), asking first if that would end programs
+    /// running in any tab.
+    fn request_quit(&mut self, then: Action) {
+        let running: Vec<(usize, String)> = if self.power_off_at.is_some() {
+            Vec::new()
+        } else {
+            let tabs = self.tabs.iter().enumerate();
+            tabs.filter_map(|(i, t)| Some((i + 1, t.running()?)))
+                .collect()
+        };
+        if running.is_empty() || self.screenshot_run || self.bench.is_some() {
+            self.perform(then);
+            return;
+        }
+        // Nothing may hide the question or take its keys.
+        self.saver = None;
+        self.picker = None;
+        self.close_menu();
+        self.set_hover_link(None);
+        let (ctx, metrics) = (self.menu_ctx(), self.menu_metrics());
+        let now = Instant::now();
+        self.menu = Some(Menu::confirm_quit(&running, then, ctx, &metrics, now));
+        // The close may have come from a taskbar or window overview.
+        self.window.set_minimized(false);
+        self.window.focus_window();
+        self.damage();
     }
 
     fn begin_power_off(&mut self) {
@@ -1157,7 +1203,8 @@ impl State {
             Action::NewWindow => self.new_window(),
             Action::CheckUpdate => self.check_update(true),
             Action::InstallUpdate => self.install_update(),
-            Action::RestartForUpdate => match update::relaunch() {
+            Action::RestartForUpdate => self.request_quit(Action::RestartNow),
+            Action::RestartNow => match update::relaunch() {
                 Ok(()) => self.begin_power_off(),
                 Err(e) => self.toast(format!("Restart failed: {e}")),
             },
@@ -1225,7 +1272,8 @@ impl State {
                     log::warn!("copy link: {e}");
                 }
             }
-            Action::Quit => self.begin_power_off(),
+            Action::Quit => self.request_quit(Action::QuitNow),
+            Action::QuitNow => self.begin_power_off(),
         }
         self.damage();
     }

@@ -7,7 +7,10 @@ mod burn;
 mod commands;
 mod config;
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
 mod menu;
+mod process;
 mod prompt;
 mod render;
 mod room;
